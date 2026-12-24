@@ -7,6 +7,7 @@ import {
   Loader2,
   Plus,
   ScanLine,
+  Upload,
   X,
 } from "lucide-react";
 import Link from "next/link";
@@ -393,13 +394,20 @@ export function StudioWorkspace({
         </div>
         <div className="flex items-center gap-2">
           <AuthControls />
+          <Link
+            href="/studio/new"
+            className="inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-semibold text-[#18120d] shadow transition hover:bg-white/90"
+          >
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            Upload room
+          </Link>
           <button
             type="button"
             onClick={handleScanRoom}
             disabled={scanning}
             title={
               isLive
-                ? "Re-run the Mistral Vision scan for this room"
+                ? "Re-run the Mistral 5 Flash scan for this room"
                 : "Connect the Convex backend to scan"
             }
             className="inline-flex items-center gap-1.5 rounded-full border border-[#c9a25e]/40 bg-[#c9a25e]/10 px-4 py-2 text-xs font-semibold text-[#e8c98a] transition hover:bg-[#c9a25e]/20 disabled:cursor-not-allowed disabled:opacity-50"
@@ -413,6 +421,21 @@ export function StudioWorkspace({
           </button>
         </div>
       </div>
+
+      {room.isDemo ? (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#c9a25e]/25 bg-[#18120d]/70 px-4 py-2.5 text-xs text-white/75">
+          <span>
+            You are viewing a pre-styled demo room. Want to scan or stage your own photo?
+          </span>
+          <Link
+            href="/studio/new"
+            className="inline-flex items-center gap-1.5 font-semibold text-[#e4c283] underline-offset-4 hover:underline"
+          >
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            Upload your own room
+          </Link>
+        </div>
+      ) : null}
 
       {/* Budget bar */}
       <BudgetBar

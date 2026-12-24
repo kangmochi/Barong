@@ -136,7 +136,7 @@ export function HeroNavbar() {
         <div className="hidden items-center gap-2 md:flex">
           <AuthControls />
           <Link
-            href={`/studio/${DEFAULT_DEMO_SLUG}`}
+            href="/studio/new"
             className="rounded-full bg-white px-5 py-2 text-sm font-semibold text-[#18120d] shadow-lg transition hover:bg-white/90"
           >
             Open Studio

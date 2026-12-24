@@ -128,6 +128,20 @@ export function StudioWorkspace({
     });
   }, [pins, initialPin]);
 
+  // Keep the selected pin synced to `?pin=N` so Share copies the active pin URL.
+  useEffect(() => {
+    if (!selectedPin) return;
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get("pin") !== String(selectedPin.pinNumber)) {
+        url.searchParams.set("pin", String(selectedPin.pinNumber));
+        window.history.replaceState(null, "", url.toString());
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [selectedPin]);
+
   // Adopt the room's currency once loaded.
   useEffect(() => {
     if (!room) return;
@@ -297,6 +311,11 @@ export function StudioWorkspace({
     traceSourcing("find-alternatives-for-pin", () =>
       mutations.sourceAlternativesForPin({ pinId: pin._id })
     )
+      .then((res) => {
+        if (res.status === "error" || res.productCount === 0) {
+          setNotice("No new store alternatives matched this pin right now. Try adjusting the label or try again.");
+        }
+      })
       .catch((err: unknown) => {
         captureBarongError(err, { action: "find-alternatives", pinId: pin._id });
         setNotice(err instanceof Error ? err.message : "Alternative search failed to start.");

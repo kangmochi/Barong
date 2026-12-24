@@ -73,6 +73,7 @@ async function captureAnchorScreenshot(
         url: safeUrl,
         width: 1280,
         height: 900,
+        full_page: false,
         wait: 2500,
       }),
       signal: controller.signal,

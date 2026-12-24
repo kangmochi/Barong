@@ -72,7 +72,7 @@ export const DEMO_ROOMS: RoomDoc[] = [
     slug: "empty-studio-room",
     title: "Empty Studio Room",
     mode: "staging",
-    imageUrl: "",
+    imageUrl: "/images/demo-empty-room.jpg",
     roomStyleSummary: "Empty studio canvas ready for virtual staging.",
     currency: "USD",
     scanStatus: "idle",

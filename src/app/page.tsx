@@ -134,8 +134,7 @@ export default function HomePage() {
           <div className="text-white/90">
             <BarongMark />
             <p className="mt-2.5 max-w-sm text-xs leading-relaxed text-white/55">
-              Pin every piece, stage your dream room. Built for Build Break
-              Week 2.
+              Pin every piece, stage your dream room.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-white/50">

@@ -380,7 +380,7 @@ const PRODUCT_JSON_PROMPT =
 function isBlockedCategoryPage(url: string): boolean {
   const lower = url.toLowerCase();
   return (
-    /\/(s|cat|category|categories|rooms|ideas|inspiration|blog|guides|search|b|browse|c|collections|departments|gp\/bestsellers)\b(\/|$|\?)/.test(lower) ||
+    /\/(s|cat|category|categories|rooms|ideas|inspiration|blog|guides|search|b|browse|c|collections|departments|stores|market|clp|gp\/bestsellers)\b(\/|$|\?)/.test(lower) ||
     /[?&](q|k|query|search|searchTerm)=/i.test(lower)
   );
 }

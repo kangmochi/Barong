@@ -19,11 +19,11 @@ import {
 } from "../src/lib/ai/mastra-agent";
 
 const RATE_LIMITS = {
-  vision_scan: { limit: 12, windowMs: 60 * 60 * 1000 },
+  vision_scan: { limit: 30, windowMs: 60 * 60 * 1000 },
   // Counts Firecrawl API calls: one pin sourcing = search + up to 2 deep
-  // scrapes + dupe search = 4 calls. 60/h fits one 12-pin scan.
-  firecrawl_search: { limit: 60, windowMs: 60 * 60 * 1000 },
-  anchor_verify: { limit: 8, windowMs: 15 * 60 * 1000 },
+  // scrapes + dupe search = 4 calls. 180/h leaves headroom for demos & QA.
+  firecrawl_search: { limit: 180, windowMs: 60 * 60 * 1000 },
+  anchor_verify: { limit: 20, windowMs: 15 * 60 * 1000 },
 } as const;
 
 type RateAction = keyof typeof RATE_LIMITS;

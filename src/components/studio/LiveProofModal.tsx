@@ -55,13 +55,15 @@ export function LiveProofModal({
   const screenshotUrl = sanitizeImageUrl(
     verification.screenshotUrl ?? product.verifiedScreenshotUrl ?? null
   );
-  const isLiveVerified =
-    verification.status === "completed" ||
-    (verification.status !== "failed" && Boolean(product.verifiedAt));
-  const inStock =
-    verification.status === "failed"
-      ? undefined
-      : (verification.inStock ?? (isLiveVerified ? product.inStock : undefined));
+  const hasLiveStock =
+    verification.status === "completed"
+      ? typeof verification.inStock === "boolean"
+      : verification.status !== "failed" &&
+        Boolean(product.verifiedAt) &&
+        typeof product.inStock === "boolean";
+  const inStock = hasLiveStock
+    ? (verification.inStock ?? product.inStock)
+    : undefined;
   const livePriceUsd =
     verification.status === "failed" ? undefined : verification.livePriceUsd;
   const verifiedAt = verification.checkedAt ?? product.verifiedAt;

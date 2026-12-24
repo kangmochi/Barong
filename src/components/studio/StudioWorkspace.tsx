@@ -170,7 +170,7 @@ export function StudioWorkspace({
 
   const handleScanRoom = () => {
     if (!isLive) {
-      setNotice("Preview mode — start `npx convex dev` to run a live Mistral Vision scan.");
+      setNotice("Preview mode. Start `npx convex dev` to run a live Mistral 5 Flash scan.");
       return;
     }
     setScanning(true);
@@ -215,7 +215,7 @@ export function StudioWorkspace({
       setLocalPins((current) => [...current, newPin]);
       setSelectedPinId(newPin._id);
       setPendingPin(null);
-      setNotice("Pin added locally (preview mode) — connect Convex to persist & source it.");
+      setNotice("Pin added locally (preview mode). Connect Convex to persist and source it.");
       return;
     }
     traceScan("point-to-scan", () =>
@@ -253,7 +253,7 @@ export function StudioWorkspace({
 
   const handleFindDupe = (pin: PinWithProducts) => {
     if (!isLive) {
-      setNotice("Preview mode — dupe sourcing needs the live Firecrawl + Mastra pipeline.");
+      setNotice("Preview mode. Alternative sourcing requires the live Firecrawl and Mastra pipeline.");
       return;
     }
     setSearchingPinIds((current) => new Set(current).add(pin._id));
@@ -264,7 +264,7 @@ export function StudioWorkspace({
     )
       .catch((err: unknown) => {
         captureBarongError(err, { action: "find-dupes", pinId: pin._id });
-        setNotice(err instanceof Error ? err.message : "Dupe search failed to start.");
+        setNotice(err instanceof Error ? err.message : "Alternative search failed to start.");
       })
       .finally(() => {
         setSearchingPinIds((current) => {

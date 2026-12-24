@@ -25,10 +25,10 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   const fixture = getDemoRoomDetail(slug);
   const title = fixture?.room.title ?? prettifySlug(slug);
   return {
-    title: `${title} — Studio`,
+    title: `${title} | Studio`,
     description:
       fixture?.room.roomStyleSummary ??
-      "Interactive Barong workspace: pin every piece, source real stores and stage cheaper dupes.",
+      "Interactive Barong workspace: pin every piece, source real stores, and discover affordable alternatives.",
     openGraph: {
       images: [fixture?.room.imageUrl || "/images/hero-bale-bali.jpg"],
     },

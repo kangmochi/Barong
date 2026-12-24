@@ -83,7 +83,7 @@ export function RoomCanvas({
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 bg-gradient-to-br from-[#18120d] via-[#0f0c09] to-[#18120d]">
             <ScanLine className="h-10 w-10 text-white/20" aria-hidden="true" />
             <p className="max-w-[260px] text-center text-xs leading-relaxed text-white/40">
-              Empty staging canvas — click anywhere to place your first pin, or
+              Empty staging canvas. Click anywhere to place your first pin, or
               upload a room photo.
             </p>
           </div>

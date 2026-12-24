@@ -218,13 +218,13 @@ export function ProductCard({
             onClick={() => onFindDupe(product)}
             title={
               actionsDisabled
-                ? "Connect the Convex backend to find dupes"
-                : "Find a cheaper dupe for this piece"
+                ? "Connect the Convex backend to find alternatives"
+                : "Find affordable alternatives for this piece"
             }
             className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300/30 bg-emerald-300/10 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-300/20 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Tag className="h-3.5 w-3.5" aria-hidden="true" />
-            Find cheaper dupe
+            Find alternatives
           </button>
         ) : null}
 

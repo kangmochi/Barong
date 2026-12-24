@@ -9,7 +9,7 @@ Components: none
 Partner stack: convex, workos, firecrawl, mastra, sentry, anchorbrowser
 Convex features: defineSchema, defineTable, index, query, mutation, action, ctx.scheduler, storage, useQuery
 Auth: WorkOS AuthKit (Soft Auth)
-AI models: Mistral Vision (`mistral-small-latest` / configurable `MISTRAL_VISION_MODEL`)
+AI models: Mistral 5 Flash (`mistral-5-flash` / configurable `MISTRAL_VISION_MODEL`)
 Started: 2026-12-24T13:50:00Z
 Last updated: 2026-12-24T15:18:00Z
 

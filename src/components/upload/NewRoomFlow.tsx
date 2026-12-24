@@ -251,7 +251,7 @@ export function NewRoomFlow() {
 
         {!mutations.isLive ? (
           <p className="text-center text-xs text-white/40">
-            Preview mode — room creation needs the live Convex backend.
+            Preview mode. Room creation requires the live Convex backend.
           </p>
         ) : null}
       </div>

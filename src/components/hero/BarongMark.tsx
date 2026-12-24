@@ -1,57 +1,35 @@
 import { cn } from "@/components/ui/cn";
 
 /**
- * Geometric Barong mask mark + lowercase wordmark.
- * Abstract triangular crown, eyes and fanged smile built from simple polygons.
+ * Custom Barong SVG emblem (user-authored vector mark in public/images/)
+ * paired with the lowercase `barong` wordmark.
  */
 export function BarongMark({
   className,
   iconClassName,
   withWordmark = true,
+  variant = "white",
 }: {
   className?: string;
   iconClassName?: string;
   withWordmark?: boolean;
+  variant?: "white" | "black";
 }) {
+  const src =
+    variant === "black"
+      ? "/images/barong-logo-black.svg"
+      : "/images/barong-logo-white.svg";
+
   return (
-    <span className={cn("inline-flex items-center gap-2", className)}>
-      <svg
-        viewBox="0 0 32 32"
-        fill="none"
-        aria-hidden="true"
-        className={cn("h-8 w-8", iconClassName)}
-      >
-        {/* Face / crown outline */}
-        <path
-          d="M16 3 L26 9 V17 L16 29 L6 17 V9 Z"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinejoin="round"
-        />
-        {/* Crown spikes */}
-        <path
-          d="M16 3 V9 M6 9 L11 12 M26 9 L21 12"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-        />
-        {/* Eyes */}
-        <circle cx="11.5" cy="15.5" r="1.7" fill="currentColor" />
-        <circle cx="20.5" cy="15.5" r="1.7" fill="currentColor" />
-        {/* Fanged smile */}
-        <path
-          d="M11 20.5 Q16 24.5 21 20.5"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-        />
-        <path
-          d="M13.5 21.5 V24 M18.5 21.5 V24"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-        />
-      </svg>
+    <span className={cn("inline-flex items-center gap-2.5", className)}>
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={src}
+        alt="Barong mark"
+        width={36}
+        height={36}
+        className={cn("h-9 w-9 shrink-0 object-contain", iconClassName)}
+      />
       {withWordmark ? (
         <span className="text-lg font-semibold lowercase tracking-tight">
           barong

@@ -47,7 +47,7 @@ export function ProductRail({
       <EmptyState
         icon={<MousePointerClick className="h-5 w-5" aria-hidden="true" />}
         title="Select a pin to see products"
-        description="Click a numbered pin on the room photo — or click empty space to pin a new piece."
+        description="Click a numbered pin on the room photo, or click any spot to pin a new piece."
         className={className}
       />
     );
@@ -99,7 +99,7 @@ export function ProductRail({
           title="No store matches yet"
           description={
             isLive
-              ? "Sourcing runs automatically after a scan. Use “Find dupes” below to re-run it for this pin."
+              ? "Sourcing runs automatically after a scan. Use “Find alternatives” below to re-run it for this pin."
               : "Preview mode: connect the Convex backend to source live store products."
           }
         />

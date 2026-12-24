@@ -90,7 +90,7 @@ export function HeroNavbar() {
     description:
       room.mode === "staging"
         ? "Virtual staging canvas"
-        : "Sourced demo room — click the pins",
+        : "Sourced demo room, click any pin to explore",
   }));
 
   const studioLinks: DropdownLink[] = [

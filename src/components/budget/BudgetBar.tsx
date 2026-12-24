@@ -154,7 +154,7 @@ export function BudgetBar({
                 )}
               >
                 of {formatCurrency(budgetUsd, currency)}
-                {overBudget ? " — over budget" : ""}
+                {overBudget ? " (over budget)" : ""}
               </span>
             ) : null}
           </div>

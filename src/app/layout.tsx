@@ -9,30 +9,30 @@ const inter = Inter({
   variable: "--font-inter",
 });
 
-const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? "http://localhost:3000";
+const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? "https://barong-nu.vercel.app";
 
 export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
   title: {
-    default: "Barong — Pin every piece. Stage your dream room.",
-    template: "%s — Barong",
+    default: "Barong | Pin every piece, stage your dream room",
+    template: "%s | Barong",
   },
   description:
-    "Drop any room photo. Pin furniture to real stores, stage cheaper dupes in your space, and walk through your makeover.",
+    "Drop a room photo. Barong pins every piece to real stores and finds affordable alternatives tailored to your space.",
   keywords: [
     "interior design",
     "virtual staging",
     "furniture sourcing",
     "Bali",
     "room makeover",
-    "cheaper dupes",
+    "affordable furniture alternatives",
   ],
   openGraph: {
     type: "website",
     siteName: "Barong",
-    title: "Barong — Pin every piece. Stage your dream room.",
+    title: "Barong | Pin every piece, stage your dream room",
     description:
-      "Drop any room photo. Pin furniture to real stores, stage cheaper dupes in your space, and walk through your makeover.",
+      "Drop a room photo. Barong pins every piece to real stores and finds affordable alternatives tailored to your space.",
     images: [
       {
         url: "/images/hero-bale-bali.jpg",
@@ -44,9 +44,9 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "Barong — Pin every piece. Stage your dream room.",
+    title: "Barong | Pin every piece, stage your dream room",
     description:
-      "Drop any room photo. Pin furniture to real stores, stage cheaper dupes in your space.",
+      "Drop a room photo. Barong pins every piece to real stores and finds affordable alternatives tailored to your space.",
     images: ["/images/hero-bale-bali.jpg"],
   },
 };

@@ -48,7 +48,7 @@ export function DemoRoomGrid() {
       {!isLive ? (
         <p className="mb-4 inline-flex items-center gap-1.5 rounded-full border border-[#c9a25e]/40 bg-[#c9a25e]/10 px-3 py-1 text-xs text-[#c9a25e]">
           <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-          Preview data — connect Convex (`npx convex dev`) for live rooms
+          Preview data. Connect Convex (`npx convex dev`) for live rooms
         </p>
       ) : null}
       <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">

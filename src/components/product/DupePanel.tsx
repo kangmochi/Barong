@@ -36,12 +36,12 @@ export function DupePanel({
         "rounded-2xl border border-emerald-300/20 bg-emerald-300/5 p-4",
         className
       )}
-      aria-label="Cheaper dupe swap panel"
+      aria-label="Affordable alternatives panel"
     >
       <div className="mb-3 flex items-center justify-between gap-2">
         <h3 className="flex items-center gap-1.5 text-sm font-semibold text-emerald-200">
           <Tag className="h-4 w-4" aria-hidden="true" />
-          Cheaper dupes
+          Affordable alternatives
         </h3>
         {onFindDupes ? (
           <button
@@ -50,12 +50,12 @@ export function DupePanel({
             onClick={() => onFindDupes(pin)}
             title={
               actionsDisabled
-                ? "Connect the Convex backend to search dupes"
+                ? "Connect the Convex backend to search alternatives"
                 : "Re-run sourcing for this pin"
             }
             className="rounded-full border border-emerald-300/30 px-3 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-300/10 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            Find dupes
+            Find alternatives
           </button>
         ) : null}
       </div>
@@ -63,8 +63,8 @@ export function DupePanel({
       {dupes.length === 0 ? (
         <EmptyState
           icon={<Tag className="h-5 w-5" aria-hidden="true" />}
-          title="No dupes sourced yet"
-          description="Dupes appear here after Firecrawl + Mastra finish sourcing this pin."
+          title="No alternatives sourced yet"
+          description="Affordable alternatives appear here after Firecrawl and Mastra finish sourcing this pin."
           className="border-emerald-300/20 bg-transparent py-6"
         />
       ) : (

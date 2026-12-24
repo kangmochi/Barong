@@ -131,6 +131,21 @@ async function resolveRoomImage(
       };
     }
   }
+  // Safe allowlisted fetch for bundled static demo room images (/images/*.jpg|png|webp)
+  if (
+    room.isDemo &&
+    /^\/images\/[a-z0-9_-]+\.(jpg|jpeg|png|webp)$/i.test(room.imageUrl)
+  ) {
+    const origin = (
+      process.env.NEXT_PUBLIC_SITE_URL?.trim() || "https://barong-nu.vercel.app"
+    ).replace(/\/+$/, "");
+    const res = await fetch(`${origin}${room.imageUrl}`);
+    if (res.ok) {
+      const buffer = Buffer.from(await res.arrayBuffer());
+      const ct = res.headers.get("content-type")?.split(";")[0] || "image/jpeg";
+      return { base64: buffer.toString("base64"), mimeType: ct };
+    }
+  }
   throw new Error(
     "Room has no uploaded image in Convex storage. Upload a room image first."
   );
@@ -847,5 +862,39 @@ export const runMastraSourcing = action({
       });
       throw error;
     }
+  },
+});
+
+/**
+ * Pin-scoped sourcing action triggered by "Find alternatives" on a single pin.
+ * Refreshes store matches and affordable alternatives ONLY for the chosen pin
+ * without rescanning or duplicating pins across the room.
+ */
+export const sourceAlternativesForPin = action({
+  args: {
+    pinId: v.id("pins"),
+  },
+  handler: async (
+    ctx,
+    args
+  ): Promise<{
+    pinId: Id<"pins">;
+    status: "ready" | "error";
+    productCount: number;
+    fromCache: boolean;
+  }> => {
+    const context = await ctx.runQuery(internal.pins.getPinForSourcing, {
+      pinId: args.pinId,
+    });
+    if (!context) throw new Error("Pin not found.");
+
+    const identity = await ctx.auth.getUserIdentity();
+    assertRoomAccess(context.room, identity?.subject);
+    const userKey = rateLimitUserKey(identity?.subject);
+
+    return await ctx.runAction(internal.actions.sourcePin, {
+      pinId: args.pinId,
+      userKey,
+    });
   },
 });

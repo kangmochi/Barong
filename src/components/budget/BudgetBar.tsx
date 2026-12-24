@@ -29,33 +29,46 @@ function csvCell(value: string | number): string {
   return `"${dangerous ? "'" : ""}${escaped}"`;
 }
 
-function buildCsv(products: ProductDoc[], currency: CurrencyCode, roomSlug: string): string {
+function buildCsv(products: ProductDoc[], currency: CurrencyCode): string {
   const rate = CURRENCY_RATES_FROM_USD[currency];
-  const header = [
-    "title",
-    "store",
-    "kind",
-    "tier",
-    "price_usd",
-    `price_${currency.toLowerCase()}`,
-    "in_stock",
-    "url",
-  ];
-  const rows = products.map((p) =>
-    [
-      p.title,
-      p.storeName,
-      p.kind,
-      p.tier,
-      p.priceUsd.toFixed(2),
-      (p.priceUsd * rate).toFixed(2),
-      p.inStock === undefined ? "" : p.inStock ? "yes" : "no",
-      p.productUrl,
-    ]
-      .map((cell) => csvCell(cell))
-      .join(",")
-  );
-  return [`# Barong export — ${roomSlug} — prices in ${currency}`, header.join(","), ...rows].join("\n");
+  const isUsd = currency === "USD";
+  const header = isUsd
+    ? ["title", "store", "kind", "tier", "price_usd", "in_stock", "url"]
+    : [
+        "title",
+        "store",
+        "kind",
+        "tier",
+        "price_usd",
+        `price_${currency.toLowerCase()}`,
+        "in_stock",
+        "url",
+      ];
+  const rows = products.map((p) => {
+    const kindLabel = p.kind === "dupe" ? "alternative" : p.kind;
+    const base = isUsd
+      ? [
+          p.title,
+          p.storeName,
+          kindLabel,
+          p.tier,
+          p.priceUsd.toFixed(2),
+          p.inStock === undefined ? "" : p.inStock ? "yes" : "no",
+          p.productUrl,
+        ]
+      : [
+          p.title,
+          p.storeName,
+          kindLabel,
+          p.tier,
+          p.priceUsd.toFixed(2),
+          (p.priceUsd * rate).toFixed(2),
+          p.inStock === undefined ? "" : p.inStock ? "yes" : "no",
+          p.productUrl,
+        ];
+    return base.map((cell) => csvCell(cell)).join(",");
+  });
+  return [header.join(","), ...rows].join("\n");
 }
 
 export function BudgetBar({
@@ -71,7 +84,7 @@ export function BudgetBar({
   onCurrencyChange: (currency: CurrencyCode) => void;
   className?: string;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [shareState, setShareState] = useState<"idle" | "copied" | "error">("idle");
 
   const totalUsd = useMemo(
     () => products.reduce((sum, p) => sum + p.priceUsd, 0),
@@ -85,15 +98,16 @@ export function BudgetBar({
   const handleShare = async () => {
     try {
       await navigator.clipboard.writeText(window.location.href);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      setShareState("copied");
+      window.setTimeout(() => setShareState("idle"), 2000);
     } catch {
-      setCopied(false);
+      setShareState("error");
+      window.setTimeout(() => setShareState("idle"), 2500);
     }
   };
 
   const handleExportCsv = () => {
-    const csv = buildCsv(products, currency, room.slug);
+    const csv = buildCsv(products, currency);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -179,12 +193,16 @@ export function BudgetBar({
           onClick={() => void handleShare()}
           className="inline-flex items-center gap-1.5 rounded-full border border-white/15 px-3 py-1.5 text-xs font-medium text-white/80 transition hover:bg-white/10 hover:text-white"
         >
-          {copied ? (
+          {shareState === "copied" ? (
             <Check className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
           ) : (
             <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
           )}
-          {copied ? "Link copied" : "Share"}
+          {shareState === "copied"
+            ? "Link copied"
+            : shareState === "error"
+              ? "Copy URL manually"
+              : "Share"}
         </button>
         <button
           type="button"

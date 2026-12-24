@@ -10,9 +10,9 @@ import { cn } from "@/components/ui/cn";
 
 /**
  * Left pane of the studio: the interactive room photo with numbered pins.
- * Clicking a pin selects it; clicking empty canvas reports the click position
- * (percent coordinates, clamped to the 2–98 range used by VisionPinItemSchema)
- * so the workspace can open the Point-to-Scan / staging pin form.
+ * Renders the photo at its true uncropped aspect ratio (`w-full h-auto`) so
+ * every pin coordinate `(xPercent, yPercent)` maps 1:1 to exact photo pixels
+ * with zero `object-cover` cropping shift.
  */
 
 function clampPercent(value: number): number {
@@ -56,8 +56,8 @@ export function RoomCanvas({
         tabIndex={0}
         aria-label={
           isStaging
-            ? "Room canvas — click to place a staging pin"
-            : "Room canvas — click to scan a spot"
+            ? "Room canvas, click to place a staging pin"
+            : "Room canvas, click to scan a spot"
         }
         onClick={handleCanvasClick}
         onKeyDown={(event) => {
@@ -67,7 +67,8 @@ export function RoomCanvas({
           }
         }}
         className={cn(
-          "relative aspect-[4/3] w-full cursor-crosshair select-none overflow-hidden rounded-3xl border border-white/10 bg-[#0f0c09]",
+          "relative w-full cursor-crosshair select-none overflow-hidden rounded-3xl border border-white/10 bg-[#0f0c09]",
+          !imageSrc && "aspect-[16/9]",
           "focus:outline-none focus:ring-2 focus:ring-[#c9a25e]/60"
         )}
       >
@@ -77,7 +78,7 @@ export function RoomCanvas({
             src={imageSrc}
             alt={room.title}
             draggable={false}
-            className="pointer-events-none absolute inset-0 h-full w-full object-cover"
+            className="pointer-events-none block h-auto w-full"
           />
         ) : (
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 bg-gradient-to-br from-[#18120d] via-[#0f0c09] to-[#18120d]">
@@ -105,7 +106,7 @@ export function RoomCanvas({
         ))}
 
         {/* Mode hint chip */}
-        <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-1.5 rounded-full border border-white/15 bg-[#18120d]/70 px-3 py-1.5 text-[11px] text-white/75 backdrop-blur-md">
+        <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-1.5 rounded-full border border-white/15 bg-[#18120d]/75 px-3 py-1.5 text-[11px] text-white/80 backdrop-blur-md">
           <MousePointerClick className="h-3.5 w-3.5 text-[#c9a25e]" aria-hidden="true" />
           {isStaging
             ? "Click anywhere to stage a piece"

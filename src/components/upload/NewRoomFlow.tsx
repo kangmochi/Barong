@@ -94,7 +94,7 @@ export function NewRoomFlow() {
         // a served imageUrl. We pass a collision-proof slug so we can navigate
         // straight to the new room (createRoom returns only the room Id).
         const slug = generateRoomSlug(title.trim());
-        await mutations.createRoom({
+        const roomId = await mutations.createRoom({
           title: title.trim(),
           slug,
           mode,
@@ -102,6 +102,16 @@ export function NewRoomFlow() {
           currency,
           budgetLimitUsd,
         });
+
+        // 3. For sourcing rooms, immediately kick off Mistral 5 Flash + Firecrawl
+        // scanning in the background so pins stream in live as soon as the studio opens.
+        if (mode === "sourcing" && roomId) {
+          void mutations
+            .scanRoom({ roomId })
+            .catch((scanErr: unknown) =>
+              captureBarongError(scanErr, { flow: "auto-scan", roomId })
+            );
+        }
 
         router.push(`/studio/${slug}`);
       });

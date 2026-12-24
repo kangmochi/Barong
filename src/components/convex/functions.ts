@@ -64,6 +64,7 @@ export const actionFunctions = {
   scanRoom: api.actions.scanRoom,
   scanPoint: api.actions.scanPoint,
   runMastraSourcing: api.actions.runMastraSourcing,
+  sourceAlternativesForPin: api.actions.sourceAlternativesForPin,
   verifyProductLive: api.actions.verifyProductLive,
 } as const;
 

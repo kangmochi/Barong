@@ -144,7 +144,7 @@ export function UploadDropzone({
                 : "Drag a room photo here, or click to browse"}
           </span>
           <span className="text-xs text-white/50">
-            JPG, PNG or WebP · up to 10 MB · scanned locally by Mistral Vision
+            JPG, PNG or WebP · up to 10 MB · scanned by Mistral 5 Flash
           </span>
         </button>
       )}

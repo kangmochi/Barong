@@ -421,12 +421,20 @@ export async function runBarongSourcingWorkflow(
   const run = await barongSourcingWorkflow.createRun();
   const result = await run.start({ inputData: parsed });
   if (result.status !== "success") {
-    const detail =
-      "error" in result && result.error
-        ? result.error instanceof Error
-          ? result.error.message
-          : String(result.error)
-        : `status=${result.status}`;
+    let detail = `status=${result.status}`;
+    if ("error" in result && result.error) {
+      if (result.error instanceof Error) {
+        detail = result.error.message;
+      } else if (typeof result.error === "string") {
+        detail = result.error;
+      } else {
+        try {
+          detail = JSON.stringify(result.error);
+        } catch {
+          detail = String(result.error);
+        }
+      }
+    }
     throw new Error(`Mastra sourcing workflow failed: ${detail}`);
   }
   return result.result;

@@ -23,6 +23,7 @@ export type VerificationView = {
   livePriceUsd?: number;
   inStock?: boolean;
   screenshotUrl?: string;
+  checkedAt?: number;
   errorMessage?: string;
 };
 
@@ -54,9 +55,16 @@ export function LiveProofModal({
   const screenshotUrl = sanitizeImageUrl(
     verification.screenshotUrl ?? product.verifiedScreenshotUrl ?? null
   );
-  const inStock = verification.inStock ?? product.inStock;
-  const livePriceUsd = verification.livePriceUsd;
-  const verifiedAt = product.verifiedAt;
+  const isLiveVerified =
+    verification.status === "completed" ||
+    (verification.status !== "failed" && Boolean(product.verifiedAt));
+  const inStock =
+    verification.status === "failed"
+      ? undefined
+      : (verification.inStock ?? (isLiveVerified ? product.inStock : undefined));
+  const livePriceUsd =
+    verification.status === "failed" ? undefined : verification.livePriceUsd;
+  const verifiedAt = verification.checkedAt ?? product.verifiedAt;
 
   return (
     <div

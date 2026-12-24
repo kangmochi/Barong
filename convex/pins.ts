@@ -189,7 +189,7 @@ export const selectProductForPin = mutation({
     const room = await ctx.db.get("rooms", pin.roomId);
     if (!room) throw new Error("Room not found.");
     const identity = await ctx.auth.getUserIdentity();
-    if (!canEditPins(room, identity?.subject)) {
+    if (!room.isDemo && !canEditPins(room, identity?.subject)) {
       throw new Error("Only the room owner or a collaborator can pick products.");
     }
     const product = await ctx.db.get("products", args.productId);

@@ -88,50 +88,50 @@ const DEMO_ROOMS: SeedRoom[] = [
         label: "Woven Rattan Pendant Lamp",
         category: "lighting",
         styleNotes: "Layered handwoven rattan dome, warm ambient glow",
-        xPercent: 37,
-        yPercent: 17,
+        xPercent: 50.0,
+        yPercent: 20.6,
         searchQuery: "woven rattan pendant lamp dome",
         products: [
           {
             kind: "match",
             tier: "designer",
-            title: "Handwoven Rattan Dome Pendant Lamp, Large",
-            storeName: "Wayfair",
+            title: "SINNERLIG Pendant Lamp, Bamboo Handmade (20\")",
+            storeName: "IKEA",
             productUrl:
-              "https://www.wayfair.com/lighting/pdp/handwoven-rattan-dome-pendant-lamp-w005123456.html",
+              "https://www.ikea.com/us/en/p/sinnerlig-pendant-lamp-bamboo-handmade-70315030/",
             imageUrl: IMG.pendant,
             priceUsd: BALE_BALI_MATCH_PRICES.lamp,
             inStock: true,
-            dimensions: '22"W x 22"D x 19"H',
+            dimensions: '20"W x 21"H',
           },
           {
             kind: "dupe",
             tier: "balanced",
-            title: "SINNERLIG Pendant Lamp, Bamboo Handmade",
+            title: "MISTERHULT Pendant Lamp, Bamboo Handmade",
             storeName: "IKEA",
             productUrl:
-              "https://www.ikea.com/us/en/p/sinnerlig-pendant-lamp-bamboo-handmade-70355986/",
+              "https://www.ikea.com/us/en/p/misterhult-pendant-lamp-bamboo-handmade-40441025/",
             imageUrl: IMG.lampWarm,
             priceUsd: 79.99,
             originalPriceText: "$99.99",
             inStock: true,
             rentFriendly: true,
-            dimensions: '24"W x 11"H',
+            dimensions: '18"W x 16"H',
             savingsPercent: savings(BALE_BALI_MATCH_PRICES.lamp, 79.99),
           },
           {
             kind: "dupe",
             tier: "budget",
-            title: "Woven Rattan Dome Ceiling Light",
-            storeName: "Target",
+            title: "TORARED Pendant Lamp Shade, Sedge Handmade",
+            storeName: "IKEA",
             productUrl:
-              "https://www.target.com/p/woven-rattan-dome-ceiling-light-threshold/-/A-89123456",
+              "https://www.ikea.com/us/en/p/torared-pendant-lamp-shade-sedge-handmade-20430382/",
             imageUrl: IMG.lampWarm,
-            priceUsd: 59.99,
+            priceUsd: 29.99,
             inStock: true,
             rentFriendly: true,
-            dimensions: '18"W x 14"H',
-            savingsPercent: savings(BALE_BALI_MATCH_PRICES.lamp, 59.99),
+            dimensions: '14"W x 14"H',
+            savingsPercent: savings(BALE_BALI_MATCH_PRICES.lamp, 29.99),
           },
         ],
       },
@@ -140,47 +140,47 @@ const DEMO_ROOMS: SeedRoom[] = [
         label: "Carved Teak Daybed",
         category: "sofa",
         styleNotes: "Low-profile carved teak frame with ivory linen cushions",
-        xPercent: 61,
-        yPercent: 56,
+        xPercent: 28.3,
+        yPercent: 78.5,
         searchQuery: "carved teak daybed sofa linen cushion",
         products: [
           {
             kind: "match",
             tier: "designer",
-            title: "Carved Teak Daybed with Linen Cushions",
-            storeName: "Wayfair",
+            title: "STOCKHOLM Sofa with Warm Sand Linen Upholstery",
+            storeName: "IKEA",
             productUrl:
-              "https://www.wayfair.com/furniture/pdp/carved-teak-daybed-with-linen-cushions-w004567890.html",
+              "https://www.ikea.com/us/en/p/stockholm-sofa-seglora-natural-20245049/",
             imageUrl: IMG.sofaRattan,
             priceUsd: BALE_BALI_MATCH_PRICES.daybed,
             inStock: true,
-            dimensions: '78"L x 36"W x 30"H',
+            dimensions: '83"L x 34"W x 31"H',
           },
           {
             kind: "dupe",
             tier: "balanced",
-            title: "Teak-Frame Daybed with Linen Cushion",
-            storeName: "Amazon",
+            title: "UPPLAND Sofa, Blekinge White Linen Blend",
+            storeName: "IKEA",
             productUrl:
-              "https://www.amazon.com/dp/B0C7TEKDAYBED",
+              "https://www.ikea.com/us/en/p/uppland-sofa-blekinge-white-s59384116/",
             imageUrl: IMG.sofaLinen,
-            priceUsd: 699,
+            priceUsd: 849,
             inStock: true,
-            dimensions: '75"L x 34"W x 29"H',
-            savingsPercent: savings(BALE_BALI_MATCH_PRICES.daybed, 699),
+            dimensions: '89"L x 36"W x 36"H',
+            savingsPercent: savings(BALE_BALI_MATCH_PRICES.daybed, 849),
           },
           {
             kind: "dupe",
             tier: "budget",
-            title: "Wood Slat Daybed with Rattan Back",
-            storeName: "Target",
+            title: "UTAKER Stackable Pine Daybed Frame",
+            storeName: "IKEA",
             productUrl:
-              "https://www.target.com/p/wood-slat-daybed-with-rattan-back-threshold/-/A-89345678",
+              "https://www.ikea.com/us/en/p/utaker-stackable-bed-pine-30360487/",
             imageUrl: IMG.sofaLinen,
-            priceUsd: 379.99,
+            priceUsd: 299,
             inStock: true,
             rentFriendly: true,
-            savingsPercent: savings(BALE_BALI_MATCH_PRICES.daybed, 379.99),
+            savingsPercent: savings(BALE_BALI_MATCH_PRICES.daybed, 299),
           },
         ],
       },
@@ -189,47 +189,47 @@ const DEMO_ROOMS: SeedRoom[] = [
         label: "Solid Teak Coffee Table",
         category: "table",
         styleNotes: "Chunky solid teak slab top with softened edges",
-        xPercent: 44,
-        yPercent: 79,
+        xPercent: 50.0,
+        yPercent: 82.3,
         searchQuery: "solid teak slab coffee table",
         products: [
           {
             kind: "match",
             tier: "balanced",
-            title: "Solid Teak Slab Coffee Table",
-            storeName: "Wayfair",
+            title: "STOCKHOLM Coffee Table, Walnut Veneer",
+            storeName: "IKEA",
             productUrl:
-              "https://www.wayfair.com/furniture/pdp/solid-teak-slab-coffee-table-w006123456.html",
+              "https://www.ikea.com/us/en/p/stockholm-coffee-table-walnut-veneer-70239710/",
             imageUrl: IMG.tableTeak,
-            priceUsd: BALE_BALI_MATCH_PRICES.table,
+            priceUsd: 299,
             inStock: true,
-            dimensions: '48"L x 28"W x 16"H',
+            dimensions: '70"L x 23"W x 15"H',
           },
           {
             kind: "dupe",
             tier: "budget",
-            title: "Solid Wood Teak Finish Coffee Table",
+            title: "LISTERBY Coffee Table, Oak Veneer",
             storeName: "IKEA",
             productUrl:
-              "https://www.ikea.com/us/en/p/teak-finish-coffee-table-80512345/",
+              "https://www.ikea.com/us/en/p/listerby-coffee-table-oak-veneer-50515316/",
             imageUrl: IMG.interiorTable,
             priceUsd: 199,
             inStock: true,
             rentFriendly: true,
-            savingsPercent: savings(BALE_BALI_MATCH_PRICES.table, 199),
+            savingsPercent: savings(299, 199),
           },
           {
             kind: "dupe",
             tier: "budget",
-            title: "Teak Slab Coffee Table with Shelf",
-            storeName: "Target",
+            title: "LACK Coffee Table, White Stained Oak Effect",
+            storeName: "IKEA",
             productUrl:
-              "https://www.target.com/p/teak-slab-coffee-table-with-shelf/-/A-89543210",
+              "https://www.ikea.com/us/en/p/lack-coffee-table-white-stained-oak-effect-50319029/",
             imageUrl: IMG.interiorDecor,
-            priceUsd: 129.99,
+            priceUsd: 49.99,
             inStock: true,
             rentFriendly: true,
-            savingsPercent: savings(BALE_BALI_MATCH_PRICES.table, 129.99),
+            savingsPercent: savings(299, 49.99),
           },
         ],
       },
@@ -396,10 +396,9 @@ const DEMO_ROOMS: SeedRoom[] = [
     slug: "empty-studio-room",
     title: "Empty Studio Room",
     mode: "staging",
-    imageUrl:
-      "https://images.unsplash.com/photo-1560448204-e02f11c3d0e2?auto=format&fit=crop&w=1600&q=80",
+    imageUrl: "/images/demo-empty-room.jpg",
     roomStyleSummary:
-      "Bright empty studio with white walls and warm wood floors, ready for virtual staging.",
+      "Bright empty studio with warm-white plaster walls, sunlit hardwood floors, and tropical garden views, ready for virtual staging.",
     currency: "USD",
     budgetLimitUsd: 2000,
     pins: [],
@@ -523,5 +522,142 @@ export const seedDemoRooms = mutation({
     }
 
     return { created, skipped };
+  },
+});
+
+/**
+ * Refresh the 3 demo rooms cleanly (replaces stale demo seed rooms, pins, and
+ * products so updated coordinates, real store URLs, and the empty room photo
+ * take effect immediately).
+ */
+export const resetDemoRooms = mutation({
+  args: {},
+  handler: async (ctx): Promise<{ refreshed: string[] }> => {
+    const refreshed: string[] = [];
+    const now = Date.now();
+
+    for (const spec of DEMO_ROOMS) {
+      const existing = await ctx.db
+        .query("rooms")
+        .withIndex("by_slug", (q) => q.eq("slug", spec.slug))
+        .first();
+      if (existing) {
+        const oldPins = await ctx.db
+          .query("pins")
+          .withIndex("by_room", (q) => q.eq("roomId", existing._id))
+          .take(100);
+        for (const p of oldPins) await ctx.db.delete("pins", p._id);
+
+        const oldProducts = await ctx.db
+          .query("products")
+          .withIndex("by_room", (q) => q.eq("roomId", existing._id))
+          .take(250);
+        for (const prod of oldProducts) await ctx.db.delete("products", prod._id);
+
+        const oldVotes = await ctx.db
+          .query("votes")
+          .withIndex("by_room", (q) => q.eq("roomId", existing._id))
+          .take(250);
+        for (const vote of oldVotes) await ctx.db.delete("votes", vote._id);
+
+        const oldVerifications = await ctx.db
+          .query("browserVerifications")
+          .withIndex("by_room", (q) => q.eq("roomId", existing._id))
+          .take(250);
+        for (const ver of oldVerifications) {
+          await ctx.db.delete("browserVerifications", ver._id);
+        }
+
+        await ctx.db.delete("rooms", existing._id);
+      }
+
+      const roomId = await ctx.db.insert("rooms", {
+        slug: spec.slug,
+        title: spec.title,
+        mode: spec.mode,
+        isDemo: true,
+        isPublic: true,
+        collaboratorIds: [],
+        imageUrl: spec.imageUrl,
+        roomStyleSummary: spec.roomStyleSummary,
+        scanStatus: "ready",
+        currency: spec.currency,
+        budgetLimitUsd: spec.budgetLimitUsd,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      for (const pinSpec of spec.pins) {
+        const pinId = await ctx.db.insert("pins", {
+          roomId,
+          pinNumber: pinSpec.pinNumber,
+          label: pinSpec.label,
+          category: pinSpec.category,
+          styleNotes: pinSpec.styleNotes,
+          xPercent: pinSpec.xPercent,
+          yPercent: pinSpec.yPercent,
+          searchQuery: pinSpec.searchQuery,
+          sourcingStatus: "ready",
+          createdAt: now,
+        });
+
+        const productIds: Array<{ kind: "match" | "dupe"; id: Id<"products"> }> = [];
+        for (const productSpec of pinSpec.products) {
+          const doc: {
+            pinId: Id<"pins">;
+            roomId: Id<"rooms">;
+            kind: "match" | "dupe";
+            tier: Tier;
+            title: string;
+            storeName: string;
+            productUrl: string;
+            imageUrl?: string;
+            priceUsd: number;
+            originalPriceText?: string;
+            inStock?: boolean;
+            rentFriendly?: boolean;
+            dimensions?: string;
+            savingsPercent?: number;
+            sourceProvider: "demo_seed";
+            createdAt: number;
+          } = {
+            pinId,
+            roomId,
+            kind: productSpec.kind,
+            tier: productSpec.tier,
+            title: productSpec.title,
+            storeName: productSpec.storeName,
+            productUrl: productSpec.productUrl,
+            priceUsd: productSpec.priceUsd,
+            sourceProvider: "demo_seed",
+            createdAt: now,
+          };
+          if (productSpec.imageUrl) doc.imageUrl = productSpec.imageUrl;
+          if (productSpec.originalPriceText) {
+            doc.originalPriceText = productSpec.originalPriceText;
+          }
+          if (productSpec.inStock !== undefined) doc.inStock = productSpec.inStock;
+          if (productSpec.rentFriendly !== undefined) {
+            doc.rentFriendly = productSpec.rentFriendly;
+          }
+          if (productSpec.dimensions) doc.dimensions = productSpec.dimensions;
+          if (productSpec.savingsPercent !== undefined) {
+            doc.savingsPercent = productSpec.savingsPercent;
+          }
+          const productId = await ctx.db.insert("products", doc);
+          productIds.push({ kind: productSpec.kind, id: productId });
+        }
+
+        const match = productIds.find((entry) => entry.kind === "match");
+        await ctx.db.patch("pins", pinId, {
+          sourcingStatus: "ready",
+          ...(match ? { selectedProductId: match.id } : {}),
+        });
+      }
+
+      refreshed.push(spec.slug);
+    }
+
+    return { refreshed };
   },
 });

@@ -19,7 +19,11 @@ import type {
   PinWithProducts,
   ProductDoc,
 } from "@/components/convex/functions";
-import { useBarongMutations, useRoomDetail } from "@/components/convex/hooks";
+import {
+  useBarongMutations,
+  useRoomDetail,
+  useRoomVotes,
+} from "@/components/convex/hooks";
 import { LiveProofModal, type VerificationView } from "@/components/studio/LiveProofModal";
 import { ProductRail } from "@/components/studio/ProductRail";
 import { RoomCanvas } from "@/components/studio/RoomCanvas";
@@ -71,10 +75,39 @@ export function StudioWorkspace({
     view: VerificationView;
   } | null>(null);
   const [votedProductIds, setVotedProductIds] = useState<ReadonlySet<string>>(new Set());
+  const [guestKey, setGuestKey] = useState<string>("guest");
   const [notice, setNotice] = useState<string | null>(null);
   const [mobileTab, setMobileTab] = useState<"canvas" | "products">("canvas");
 
+  // Stable per-browser guest voter key so votes persist and never collide.
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem("barong_guest_key");
+      if (stored && stored.length >= 6) {
+        setGuestKey(stored);
+      } else {
+        const fresh = `guest_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+        window.localStorage.setItem("barong_guest_key", fresh);
+        setGuestKey(fresh);
+      }
+    } catch {
+      /* private browsing fallback */
+    }
+  }, []);
+
   const room = detail?.room ?? null;
+  const liveVotes = useRoomVotes(isLive ? room?._id : null);
+  const voterKey = user?.id ?? guestKey;
+
+  // Hydrate realtime vote state from Convex across reloads & tabs.
+  useEffect(() => {
+    if (!isLive) return;
+    const mine = new Set<string>();
+    for (const v of liveVotes) {
+      if (v.voterKey === voterKey) mine.add(v.productId);
+    }
+    setVotedProductIds(mine);
+  }, [isLive, liveVotes, voterKey]);
   const pins = useMemo(() => {
     const base = detail?.pins ?? [];
     return [...base, ...localPins].sort((a, b) => a.pinNumber - b.pinNumber);
@@ -120,7 +153,7 @@ export function StudioWorkspace({
     [pins, localSelections]
   );
 
-  const voterKey = user?.id ?? "guest";
+  // voterKey is computed above using WorkOS user?.id or persistent guestKey.
 
   if (isLoading) {
     return (
@@ -258,13 +291,14 @@ export function StudioWorkspace({
       return;
     }
     setSearchingPinIds((current) => new Set(current).add(pin._id));
-    // The public sourcing trigger is room-scoped (runMastraSourcing); results
-    // stream back into every pin via the live products query.
-    traceSourcing("find-cheaper-dupes", () =>
-      mutations.runMastraSourcing({ roomId: room._id })
+    setNotice(null);
+    // Pin-scoped sourcing: refreshes matches & affordable alternatives ONLY for
+    // this pin without rescanning or duplicating other pins in the room.
+    traceSourcing("find-alternatives-for-pin", () =>
+      mutations.sourceAlternativesForPin({ pinId: pin._id })
     )
       .catch((err: unknown) => {
-        captureBarongError(err, { action: "find-dupes", pinId: pin._id });
+        captureBarongError(err, { action: "find-alternatives", pinId: pin._id });
         setNotice(err instanceof Error ? err.message : "Alternative search failed to start.");
       })
       .finally(() => {
@@ -279,7 +313,7 @@ export function StudioWorkspace({
   const handleScanPoint = () => {
     if (!pendingPin) return;
     if (!isLive) {
-      setNotice("Preview mode — point-to-scan needs the live Mistral Vision pipeline.");
+      setNotice("Preview mode. Point-to-scan requires the live Mistral 5 Flash pipeline.");
       return;
     }
     setScanning(true);
@@ -305,9 +339,9 @@ export function StudioWorkspace({
   const handleVerify = (product: ProductDoc) => {
     if (!isLive) {
       if (product.verifiedAt) {
-        setVerifying({ product, view: { status: "completed" } });
+        setVerifying({ product, view: { status: "completed", checkedAt: product.verifiedAt } });
       } else {
-        setNotice("Preview mode — live Anchor Browser verification needs the Convex backend.");
+        setNotice("Preview mode. Live Anchor Browser verification requires the Convex backend.");
       }
       return;
     }
@@ -323,6 +357,7 @@ export function StudioWorkspace({
             livePriceUsd: result.livePriceUsd,
             inStock: result.inStock,
             screenshotUrl: result.screenshotUrl,
+            checkedAt: result.status === "failed" ? undefined : Date.now(),
             errorMessage: result.error,
           },
         });
@@ -340,16 +375,26 @@ export function StudioWorkspace({
   };
 
   const handleVote = (product: ProductDoc) => {
+    const wasVoted = votedProductIds.has(product._id);
     setVotedProductIds((current) => {
       const next = new Set(current);
-      if (next.has(product._id)) next.delete(product._id);
+      if (wasVoted) next.delete(product._id);
       else next.add(product._id);
       return next;
     });
     if (!isLive) return;
     mutations
       .toggleVote({ roomId: room._id, productId: product._id, voterKey })
-      .catch((err: unknown) => captureBarongError(err, { action: "toggle-vote" }));
+      .catch((err: unknown) => {
+        // Rollback optimistic vote if server rejects
+        setVotedProductIds((current) => {
+          const next = new Set(current);
+          if (wasVoted) next.add(product._id);
+          else next.delete(product._id);
+          return next;
+        });
+        captureBarongError(err, { action: "toggle-vote" });
+      });
   };
 
   const railPin = selectedPin

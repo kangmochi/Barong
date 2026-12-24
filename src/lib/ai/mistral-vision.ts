@@ -216,18 +216,14 @@ function normalizeItem(
   return parsed.success ? parsed.data : null;
 }
 
-async function callMistralVisionJson(
+async function requestMistralVision(
+  apiKey: string,
+  model: string,
   systemPrompt: string,
   userPrompt: string,
   image: NormalizedImage,
-  options?: { maxTokens?: number }
-): Promise<unknown> {
-  const apiKey = process.env.MISTRAL_API_KEY?.trim();
-  if (!apiKey) {
-    throw new MistralVisionError("MISTRAL_API_KEY is not set.");
-  }
-
-  const model = resolveVisionModel();
+  maxTokens: number
+): Promise<{ finishReason?: string; content: unknown }> {
   const isReasoningModel = /^(mistral-5|magistral)/i.test(model);
   let response: Response;
   try {
@@ -239,8 +235,9 @@ async function callMistralVisionJson(
       },
       body: JSON.stringify({
         model,
-        ...(isReasoningModel ? {} : { temperature: 0.1 }),
-        max_tokens: options?.maxTokens ?? 1800,
+        ...(isReasoningModel
+          ? { reasoning_effort: "low", max_tokens: Math.max(maxTokens, 4096) }
+          : { temperature: 0.1, max_tokens: maxTokens }),
         response_format: { type: "json_object" },
         messages: [
           { role: "system", content: systemPrompt },
@@ -269,9 +266,59 @@ async function callMistralVisionJson(
   }
 
   const payload = (await response.json()) as {
-    choices?: Array<{ message?: { content?: unknown } }>;
+    choices?: Array<{
+      finish_reason?: string;
+      message?: { content?: unknown };
+    }>;
   };
-  return parseJsonContent(payload.choices?.[0]?.message?.content);
+  return {
+    finishReason: payload.choices?.[0]?.finish_reason,
+    content: payload.choices?.[0]?.message?.content,
+  };
+}
+
+async function callMistralVisionJson(
+  systemPrompt: string,
+  userPrompt: string,
+  image: NormalizedImage,
+  options?: { maxTokens?: number }
+): Promise<unknown> {
+  const apiKey = process.env.MISTRAL_API_KEY?.trim();
+  if (!apiKey) {
+    throw new MistralVisionError("MISTRAL_API_KEY is not set.");
+  }
+
+  const primaryModel = resolveVisionModel();
+  const maxTokens = options?.maxTokens ?? 2400;
+  const first = await requestMistralVision(
+    apiKey,
+    primaryModel,
+    systemPrompt,
+    userPrompt,
+    image,
+    maxTokens
+  );
+
+  const firstText = extractTextContent(first.content);
+  if (firstText.trim().length > 0 && first.finishReason !== "length") {
+    return parseJsonContent(first.content);
+  }
+
+  // Fallback to non-reasoning vision model if reasoning tokens exhausted the budget
+  const fallbackModel = "mistral-small-latest";
+  if (primaryModel !== fallbackModel) {
+    const retry = await requestMistralVision(
+      apiKey,
+      fallbackModel,
+      systemPrompt,
+      userPrompt,
+      image,
+      2400
+    );
+    return parseJsonContent(retry.content);
+  }
+
+  return parseJsonContent(first.content);
 }
 
 const SCAN_SYSTEM_PROMPT = [

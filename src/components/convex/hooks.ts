@@ -166,6 +166,17 @@ export function useRoomDetail(slug: string): RoomDetailState {
   }, [roomQuery, room, pinsQuery, productsQuery, slug, timedOut]);
 }
 
+export function useRoomVotes(roomId: Id<"rooms"> | null | undefined) {
+  const votesQuery = useQuery(
+    voteFunctions.listRoomVotes,
+    isConvexConfigured && roomId ? { roomId } : "skip"
+  );
+  return useMemo(() => {
+    if (!votesQuery) return [];
+    return votesQuery;
+  }, [votesQuery]);
+}
+
 function previewModeError(action: string): Error {
   return new Error(
     `${action} requires the live Convex backend. Start it with \`npx convex dev\` and set NEXT_PUBLIC_CONVEX_URL.`
@@ -181,6 +192,9 @@ export function useBarongMutations() {
   const scanRoomAction = useAction(actionFunctions.scanRoom);
   const scanPointAction = useAction(actionFunctions.scanPoint);
   const runMastraSourcingAction = useAction(actionFunctions.runMastraSourcing);
+  const sourceAlternativesForPinAction = useAction(
+    actionFunctions.sourceAlternativesForPin
+  );
   const verifyProductLiveAction = useAction(actionFunctions.verifyProductLive);
   const addManualPinMutation = useMutation(pinFunctions.addManualPin);
   const selectProductMutation = useMutation(pinFunctions.selectProductForPin);
@@ -209,6 +223,10 @@ export function useBarongMutations() {
       scanRoom: guard("Room scan", scanRoomAction),
       scanPoint: guard("Point-to-scan", scanPointAction),
       runMastraSourcing: guard("Mastra sourcing", runMastraSourcingAction),
+      sourceAlternativesForPin: guard(
+        "Pin alternative sourcing",
+        sourceAlternativesForPinAction
+      ),
       verifyProductLive: guard("Live verification", verifyProductLiveAction),
       addManualPin: guard("Adding a pin", addManualPinMutation),
       selectProductForPin: guard("Selecting a product", selectProductMutation),
@@ -223,6 +241,7 @@ export function useBarongMutations() {
     scanRoomAction,
     scanPointAction,
     runMastraSourcingAction,
+    sourceAlternativesForPinAction,
     verifyProductLiveAction,
     addManualPinMutation,
     selectProductMutation,

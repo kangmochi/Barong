@@ -15,7 +15,7 @@ export function BaleBaliHero() {
   const studioHref = `/studio/${DEFAULT_DEMO_SLUG}`;
 
   return (
-    <section className="relative h-[min(100svh,56.25vw)] min-h-[600px] w-full overflow-hidden bg-[#0f0c09]">
+    <section className="relative aspect-[16/10] min-h-[420px] w-full overflow-hidden bg-[#0f0c09] sm:aspect-[16/9] lg:h-[min(100svh,56.25vw)] lg:min-h-[600px]">
       {/* True-scale Bale Bali background — zero zoom, zero wobble */}
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img

@@ -380,8 +380,8 @@ const PRODUCT_JSON_PROMPT =
 function isBlockedCategoryPage(url: string): boolean {
   const lower = url.toLowerCase();
   return (
-    /\/(cat|category|categories|rooms|ideas|inspiration|blog|guides|search|s\?|b\/|browse)\b/.test(lower) ||
-    /[?&](q|k|query|search)=/.test(lower)
+    /\/(s|cat|category|categories|rooms|ideas|inspiration|blog|guides|search|b|browse|c|collections|departments|gp\/bestsellers)\b(\/|$|\?)/.test(lower) ||
+    /[?&](q|k|query|search|searchTerm)=/i.test(lower)
   );
 }
 
@@ -390,10 +390,23 @@ function isLikelyProductPage(url: string): boolean {
   return (
     /\/p\/[^/]+/.test(lower) ||
     /\/pdp\//.test(lower) ||
-    /\/dp\/[a-z0-9]{8,}/i.test(lower) ||
-    /\/products?\//.test(lower) ||
-    /\/ip\//.test(lower)
+    /\/dp\/[a-z0-9]{10}\b/i.test(lower) ||
+    /\/products\/[^/?#]+/.test(lower) ||
+    /\/listing\/\d+/.test(lower) ||
+    /\/ip\/[^/]+/.test(lower)
   );
+}
+
+function isUsableProductImage(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  const lower = url.toLowerCase();
+  if (
+    lower.endsWith(".svg") ||
+    /(logo|favicon|icon|sprite|basket|cart|badge|placeholder|blank\.)/.test(lower)
+  ) {
+    return undefined;
+  }
+  return url;
 }
 
 function buildProduct(
@@ -441,9 +454,10 @@ function buildProduct(
   );
 
   let imageUrl: string | undefined;
-  const rawImage =
+  const rawImage = isUsableProductImage(
     (typeof json.imageUrl === "string" && json.imageUrl.trim()) ||
-    extractImageUrl(result);
+      extractImageUrl(result)
+  );
   if (rawImage) {
     try {
       const parsedImage = assertSafePublicUrl(rawImage);

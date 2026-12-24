@@ -12,7 +12,7 @@ import {
 } from "../../types/barong";
 
 const MISTRAL_CHAT_URL = "https://api.mistral.ai/v1/chat/completions";
-const DEFAULT_VISION_MODEL = "mistral-5-flash";
+const DEFAULT_VISION_MODEL = "mistral-small-latest";
 
 const ALLOWED_MIME_TYPES = new Set([
   "image/jpeg",
@@ -250,11 +250,8 @@ async function callMistralVisionJson(
 }
 
 const SCAN_SYSTEM_PROMPT = [
-  "You are Barong, a precision interior design vision analyst and furniture sourcing specialist.",
-  "Identify ONLY clearly visible, shoppable furniture, lighting, rugs, and decor actually present in the photo.",
-  "Measure xPercent (0=left edge, 50=horizontal center, 100=right edge) and yPercent (0=top edge, 50=vertical center, 100=bottom edge) at the EXACT visual center of each object, never on empty walls or windows.",
-  "Write each searchQuery with specific color + material + style + furniture type (e.g. 'cream linen 3 seater sofa wooden legs' or 'woven rattan dome pendant light') so online store searches return accurate matches.",
-  "Return ONLY a valid JSON object, no prose, no markdown fences.",
+  "You are Barong, an expert interior stylist and furniture spotter for South-East Asian tropical interiors.",
+  "Return ONLY a JSON object, no prose, no markdown fences.",
 ].join(" ");
 
 const SCAN_USER_PROMPT = [

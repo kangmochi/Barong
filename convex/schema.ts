@@ -1,0 +1,148 @@
+import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+
+/**
+ * BARONG — Single Source of Truth Convex Schema
+ * Stack: Convex + Firecrawl + Anchor Browser + WorkOS + Sentry + Mastra + Mistral Vision
+ */
+export default defineSchema({
+  // 1. Rooms (uploaded by users or seeded Demo Rooms)
+  rooms: defineTable({
+    slug: v.string(),
+    title: v.string(),
+    mode: v.union(v.literal("sourcing"), v.literal("staging")),
+    isDemo: v.boolean(),
+    isPublic: v.boolean(),
+    ownerId: v.optional(v.string()), // WorkOS user ID (undefined for guest/demo)
+    ownerName: v.optional(v.string()),
+    collaboratorIds: v.array(v.string()),
+    imageStorageId: v.optional(v.id("_storage")),
+    imageUrl: v.string(),
+    roomStyleSummary: v.optional(v.string()),
+    scanStatus: v.union(
+      v.literal("idle"),
+      v.literal("scanning"),
+      v.literal("ready"),
+      v.literal("error")
+    ),
+    scanError: v.optional(v.string()),
+    currency: v.string(), // "USD" | "IDR" | "EUR" | etc.
+    budgetLimitUsd: v.optional(v.number()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_slug", ["slug"])
+    .index("by_owner", ["ownerId"])
+    .index("by_demo", ["isDemo"]),
+
+  // 2. Furniture Pins detected by Mistral Vision or placed by user in Virtual Staging
+  pins: defineTable({
+    roomId: v.id("rooms"),
+    pinNumber: v.number(), // 1, 2, 3...
+    label: v.string(),
+    category: v.string(), // "sofa" | "table" | "lighting" | "decor" | "rug" | "storage" | "other"
+    styleNotes: v.optional(v.string()),
+    xPercent: v.number(),
+    yPercent: v.number(),
+    searchQuery: v.string(),
+    sourcingStatus: v.union(
+      v.literal("pending"),
+      v.literal("searching"),
+      v.literal("ready"),
+      v.literal("error")
+    ),
+    selectedProductId: v.optional(v.id("products")),
+    createdAt: v.number(),
+  })
+    .index("by_room", ["roomId"])
+    .index("by_room_number", ["roomId", "pinNumber"]),
+
+  // 3. Real Store Products & Cheaper Dupes sourced via Firecrawl + Mastra
+  products: defineTable({
+    pinId: v.id("pins"),
+    roomId: v.id("rooms"),
+    kind: v.union(v.literal("match"), v.literal("dupe")),
+    tier: v.union(
+      v.literal("budget"),
+      v.literal("balanced"),
+      v.literal("designer")
+    ),
+    title: v.string(),
+    storeName: v.string(),
+    productUrl: v.string(),
+    imageUrl: v.optional(v.string()),
+    priceUsd: v.number(),
+    originalPriceText: v.optional(v.string()),
+    inStock: v.optional(v.boolean()),
+    rentFriendly: v.optional(v.boolean()),
+    dimensions: v.optional(v.string()),
+    savingsPercent: v.optional(v.number()),
+    sourceProvider: v.union(
+      v.literal("firecrawl"),
+      v.literal("anchorbrowser"),
+      v.literal("demo_seed")
+    ),
+    // Optional Anchor Browser live verification metadata
+    verifiedAt: v.optional(v.number()),
+    verifiedScreenshotUrl: v.optional(v.string()),
+    createdAt: v.number(),
+  })
+    .index("by_pin", ["pinId"])
+    .index("by_room", ["roomId"]),
+
+  // 4. Anchor Browser Live Verification Jobs (stock, live price & page screenshot)
+  browserVerifications: defineTable({
+    roomId: v.id("rooms"),
+    productId: v.id("products"),
+    requestedByUserId: v.optional(v.string()),
+    targetUrl: v.string(),
+    status: v.union(
+      v.literal("queued"),
+      v.literal("running"),
+      v.literal("completed"),
+      v.literal("failed")
+    ),
+    livePriceUsd: v.optional(v.number()),
+    inStock: v.optional(v.boolean()),
+    screenshotStorageId: v.optional(v.id("_storage")),
+    screenshotUrl: v.optional(v.string()),
+    errorMessage: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_room", ["roomId"])
+    .index("by_product", ["productId"]),
+
+  // 5. Collaborative Votes on Dupes / Products (Realtime Convex)
+  votes: defineTable({
+    roomId: v.id("rooms"),
+    productId: v.id("products"),
+    voterKey: v.string(),
+    voterName: v.optional(v.string()),
+    createdAt: v.number(),
+  })
+    .index("by_room", ["roomId"])
+    .index("by_product", ["productId"])
+    .index("by_product_voter", ["productId", "voterKey"]),
+
+  // 6. Firecrawl Scrape/Search Cache (saves credits & speeds up repeat queries)
+  scrapeCache: defineTable({
+    cacheKey: v.string(),
+    query: v.string(),
+    resultsJson: v.string(),
+    expiresAt: v.number(),
+    createdAt: v.number(),
+  }).index("by_key", ["cacheKey"]),
+
+  // 7. Per-User Rate Limits (protects Firecrawl, Mistral, & Anchor Browser credits)
+  rateLimits: defineTable({
+    userKey: v.string(),
+    action: v.union(
+      v.literal("vision_scan"),
+      v.literal("firecrawl_search"),
+      v.literal("anchor_verify")
+    ),
+    windowStart: v.number(),
+    count: v.number(),
+  }).index("by_user_action", ["userKey", "action"]),
+});

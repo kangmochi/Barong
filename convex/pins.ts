@@ -1,0 +1,578 @@
+import { v } from "convex/values";
+import {
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+} from "./_generated/server";
+import { internal } from "./_generated/api";
+import type { Doc, Id } from "./_generated/dataModel";
+
+const PIN_CATEGORIES = [
+  "sofa",
+  "table",
+  "lighting",
+  "chair",
+  "rug",
+  "decor",
+  "storage",
+  "bed",
+  "other",
+];
+
+function canViewRoom(room: Doc<"rooms">, subject?: string): boolean {
+  if (room.isDemo || room.isPublic) return true;
+  if (!subject) return false;
+  return room.ownerId === subject || room.collaboratorIds.includes(subject);
+}
+
+function canEditPins(room: Doc<"rooms">, subject?: string): boolean {
+  if (room.isDemo) return room.mode === "staging";
+  if (room.ownerId === undefined) return true; // guest workspace room
+  if (!subject) return false;
+  return room.ownerId === subject || room.collaboratorIds.includes(subject);
+}
+
+function assertCategory(category: string): void {
+  if (!PIN_CATEGORIES.includes(category)) {
+    throw new Error(`Unsupported furniture category "${category}".`);
+  }
+}
+
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 50;
+  return Math.round(Math.min(98, Math.max(2, value)) * 10) / 10;
+}
+
+function isHttpUrl(url: string): boolean {
+  return url.startsWith("https://") || url.startsWith("http://");
+}
+
+export const listPinsForRoom = query({
+  args: { roomId: v.id("rooms") },
+  handler: async (ctx, args) => {
+    const room = await ctx.db.get("rooms", args.roomId);
+    if (!room) return [];
+    const identity = await ctx.auth.getUserIdentity();
+    if (!canViewRoom(room, identity?.subject)) {
+      throw new Error("Not authorized to view this room.");
+    }
+    return await ctx.db
+      .query("pins")
+      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+      .order("asc")
+      .take(100);
+  },
+});
+
+export const listProductsForPin = query({
+  args: { pinId: v.id("pins") },
+  handler: async (ctx, args) => {
+    const pin = await ctx.db.get("pins", args.pinId);
+    if (!pin) return [];
+    const room = await ctx.db.get("rooms", pin.roomId);
+    if (!room) return [];
+    const identity = await ctx.auth.getUserIdentity();
+    if (!canViewRoom(room, identity?.subject)) {
+      throw new Error("Not authorized to view this room.");
+    }
+    const products = await ctx.db
+      .query("products")
+      .withIndex("by_pin", (q) => q.eq("pinId", args.pinId))
+      .take(50);
+    return products.sort((a, b) => a.priceUsd - b.priceUsd);
+  },
+});
+
+export const listProductsForRoom = query({
+  args: { roomId: v.id("rooms") },
+  handler: async (ctx, args) => {
+    const room = await ctx.db.get("rooms", args.roomId);
+    if (!room) return [];
+    const identity = await ctx.auth.getUserIdentity();
+    if (!canViewRoom(room, identity?.subject)) {
+      throw new Error("Not authorized to view this room.");
+    }
+    return await ctx.db
+      .query("products")
+      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+      .take(200);
+  },
+});
+
+export const addManualPin = mutation({
+  args: {
+    roomId: v.id("rooms"),
+    label: v.string(),
+    category: v.string(),
+    styleNotes: v.optional(v.string()),
+    xPercent: v.number(),
+    yPercent: v.number(),
+    searchQuery: v.optional(v.string()),
+    pinNumber: v.optional(v.number()),
+  },
+  handler: async (ctx, args): Promise<Id<"pins">> => {
+    const room = await ctx.db.get("rooms", args.roomId);
+    if (!room) throw new Error("Room not found.");
+    const identity = await ctx.auth.getUserIdentity();
+    if (!canEditPins(room, identity?.subject)) {
+      throw new Error("Sign in as the room owner to add pins.");
+    }
+
+    const label = args.label.replace(/\s+/g, " ").trim().slice(0, 80);
+    if (label.length < 2) {
+      throw new Error("Pin label must be at least 2 characters.");
+    }
+    assertCategory(args.category);
+    const searchQuery = (args.searchQuery?.trim() || `${label} ${args.category}`).slice(
+      0,
+      140
+    );
+
+    let pinNumber = args.pinNumber;
+    if (pinNumber === undefined) {
+      const lastPin = await ctx.db
+        .query("pins")
+        .withIndex("by_room_number", (q) => q.eq("roomId", args.roomId))
+        .order("desc")
+        .first();
+      pinNumber = (lastPin?.pinNumber ?? 0) + 1;
+    } else if (!Number.isFinite(pinNumber) || pinNumber < 1) {
+      throw new Error("pinNumber must be a positive number.");
+    }
+
+    const pinDoc: {
+      roomId: Id<"rooms">;
+      pinNumber: number;
+      label: string;
+      category: string;
+      styleNotes?: string;
+      xPercent: number;
+      yPercent: number;
+      searchQuery: string;
+      sourcingStatus: "pending";
+      createdAt: number;
+    } = {
+      roomId: args.roomId,
+      pinNumber: Math.floor(pinNumber),
+      label,
+      category: args.category,
+      xPercent: clampPercent(args.xPercent),
+      yPercent: clampPercent(args.yPercent),
+      searchQuery,
+      sourcingStatus: "pending",
+      createdAt: Date.now(),
+    };
+    if (args.styleNotes?.trim()) {
+      pinDoc.styleNotes = args.styleNotes.trim().slice(0, 160);
+    }
+
+    const pinId = await ctx.db.insert("pins", pinDoc);
+    // Server-derived only: signed-in subject or the shared guest bucket.
+    const userKey = identity?.subject ?? "guest:global";
+    await ctx.scheduler.runAfter(0, internal.actions.sourcePin, {
+      pinId,
+      userKey,
+    });
+    return pinId;
+  },
+});
+
+export const selectProductForPin = mutation({
+  args: {
+    pinId: v.id("pins"),
+    productId: v.id("products"),
+  },
+  handler: async (ctx, args) => {
+    const pin = await ctx.db.get("pins", args.pinId);
+    if (!pin) throw new Error("Pin not found.");
+    const room = await ctx.db.get("rooms", pin.roomId);
+    if (!room) throw new Error("Room not found.");
+    const identity = await ctx.auth.getUserIdentity();
+    if (!canEditPins(room, identity?.subject)) {
+      throw new Error("Only the room owner or a collaborator can pick products.");
+    }
+    const product = await ctx.db.get("products", args.productId);
+    if (!product || product.pinId !== args.pinId) {
+      throw new Error("Product does not belong to this pin.");
+    }
+    await ctx.db.patch("pins", args.pinId, {
+      selectedProductId: args.productId,
+    });
+    return null;
+  },
+});
+
+export const deletePin = mutation({
+  args: { pinId: v.id("pins") },
+  handler: async (ctx, args) => {
+    const pin = await ctx.db.get("pins", args.pinId);
+    if (!pin) return null;
+    const room = await ctx.db.get("rooms", pin.roomId);
+    if (!room) throw new Error("Room not found.");
+    const identity = await ctx.auth.getUserIdentity();
+    if (!canEditPins(room, identity?.subject)) {
+      throw new Error("Only the room owner or a collaborator can delete pins.");
+    }
+
+    const products = await ctx.db
+      .query("products")
+      .withIndex("by_pin", (q) => q.eq("pinId", args.pinId))
+      .take(100);
+    for (const product of products) {
+      const votes = await ctx.db
+        .query("votes")
+        .withIndex("by_product", (q) => q.eq("productId", product._id))
+        .take(200);
+      for (const vote of votes) {
+        await ctx.db.delete("votes", vote._id);
+      }
+      const verifications = await ctx.db
+        .query("browserVerifications")
+        .withIndex("by_product", (q) => q.eq("productId", product._id))
+        .take(50);
+      for (const verification of verifications) {
+        await ctx.db.delete("browserVerifications", verification._id);
+      }
+      await ctx.db.delete("products", product._id);
+    }
+    await ctx.db.delete("pins", args.pinId);
+    return null;
+  },
+});
+
+/**
+ * Internal: persist vision scan pins and mark the room scan ready.
+ */
+export const applyScanResult = internalMutation({
+  args: {
+    roomId: v.id("rooms"),
+    roomStyleSummary: v.optional(v.string()),
+    pins: v.array(
+      v.object({
+        label: v.string(),
+        category: v.string(),
+        styleNotes: v.optional(v.string()),
+        xPercent: v.number(),
+        yPercent: v.number(),
+        searchQuery: v.string(),
+      })
+    ),
+  },
+  handler: async (ctx, args): Promise<Id<"pins">[]> => {
+    const room = await ctx.db.get("rooms", args.roomId);
+    if (!room) throw new Error("Room not found.");
+
+    const lastPin = await ctx.db
+      .query("pins")
+      .withIndex("by_room_number", (q) => q.eq("roomId", args.roomId))
+      .order("desc")
+      .first();
+    let nextNumber = (lastPin?.pinNumber ?? 0) + 1;
+    const now = Date.now();
+    const pinIds: Id<"pins">[] = [];
+
+    for (const item of args.pins) {
+      const doc: {
+        roomId: Id<"rooms">;
+        pinNumber: number;
+        label: string;
+        category: string;
+        styleNotes?: string;
+        xPercent: number;
+        yPercent: number;
+        searchQuery: string;
+        sourcingStatus: "pending";
+        createdAt: number;
+      } = {
+        roomId: args.roomId,
+        pinNumber: nextNumber,
+        label: item.label.slice(0, 80),
+        category: item.category,
+        xPercent: clampPercent(item.xPercent),
+        yPercent: clampPercent(item.yPercent),
+        searchQuery: item.searchQuery.slice(0, 140),
+        sourcingStatus: "pending",
+        createdAt: now,
+      };
+      if (item.styleNotes) doc.styleNotes = item.styleNotes.slice(0, 160);
+      const pinId = await ctx.db.insert("pins", doc);
+      pinIds.push(pinId);
+      nextNumber += 1;
+    }
+
+    const patch: {
+      scanStatus: "ready";
+      updatedAt: number;
+      scanError?: string;
+      roomStyleSummary?: string;
+    } = { scanStatus: "ready", updatedAt: now };
+    if (args.roomStyleSummary !== undefined) {
+      patch.roomStyleSummary = args.roomStyleSummary.slice(0, 400);
+    }
+    await ctx.db.patch("rooms", args.roomId, patch);
+    return pinIds;
+  },
+});
+
+/**
+ * Internal: insert a single pin from a point-to-scan click.
+ */
+export const insertSinglePin = internalMutation({
+  args: {
+    roomId: v.id("rooms"),
+    label: v.string(),
+    category: v.string(),
+    styleNotes: v.optional(v.string()),
+    xPercent: v.number(),
+    yPercent: v.number(),
+    searchQuery: v.string(),
+  },
+  handler: async (ctx, args): Promise<Id<"pins">> => {
+    const room = await ctx.db.get("rooms", args.roomId);
+    if (!room) throw new Error("Room not found.");
+
+    const lastPin = await ctx.db
+      .query("pins")
+      .withIndex("by_room_number", (q) => q.eq("roomId", args.roomId))
+      .order("desc")
+      .first();
+    const doc: {
+      roomId: Id<"rooms">;
+      pinNumber: number;
+      label: string;
+      category: string;
+      styleNotes?: string;
+      xPercent: number;
+      yPercent: number;
+      searchQuery: string;
+      sourcingStatus: "pending";
+      createdAt: number;
+    } = {
+      roomId: args.roomId,
+      pinNumber: (lastPin?.pinNumber ?? 0) + 1,
+      label: args.label.slice(0, 80),
+      category: args.category,
+      xPercent: clampPercent(args.xPercent),
+      yPercent: clampPercent(args.yPercent),
+      searchQuery: args.searchQuery.slice(0, 140),
+      sourcingStatus: "pending",
+      createdAt: Date.now(),
+    };
+    if (args.styleNotes) doc.styleNotes = args.styleNotes.slice(0, 160);
+    return await ctx.db.insert("pins", doc);
+  },
+});
+
+/**
+ * Internal: load a pin and its room for the sourcing action.
+ */
+export const getPinForSourcing = internalQuery({
+  args: { pinId: v.id("pins") },
+  handler: async (ctx, args) => {
+    const pin = await ctx.db.get("pins", args.pinId);
+    if (!pin) return null;
+    const room = await ctx.db.get("rooms", pin.roomId);
+    if (!room) return null;
+    return { pin, room };
+  },
+});
+
+export const setPinStatus = internalMutation({
+  args: {
+    pinId: v.id("pins"),
+    sourcingStatus: v.union(
+      v.literal("pending"),
+      v.literal("searching"),
+      v.literal("ready"),
+      v.literal("error")
+    ),
+  },
+  handler: async (ctx, args) => {
+    const pin = await ctx.db.get("pins", args.pinId);
+    if (!pin) return null;
+    await ctx.db.patch("pins", args.pinId, {
+      sourcingStatus: args.sourcingStatus,
+    });
+    return null;
+  },
+});
+
+/**
+ * Internal: replace a pin's sourced products (matches + cheaper dupes) and
+ * mark the pin ready.
+ */
+export const storeSourcedProducts = internalMutation({
+  args: {
+    pinId: v.id("pins"),
+    roomId: v.id("rooms"),
+    products: v.array(
+      v.object({
+        kind: v.union(v.literal("match"), v.literal("dupe")),
+        tier: v.union(
+          v.literal("budget"),
+          v.literal("balanced"),
+          v.literal("designer")
+        ),
+        title: v.string(),
+        storeName: v.string(),
+        productUrl: v.string(),
+        imageUrl: v.optional(v.string()),
+        priceUsd: v.number(),
+        originalPriceText: v.optional(v.string()),
+        inStock: v.optional(v.boolean()),
+        rentFriendly: v.optional(v.boolean()),
+        dimensions: v.optional(v.string()),
+        savingsPercent: v.optional(v.number()),
+        sourceProvider: v.union(
+          v.literal("firecrawl"),
+          v.literal("anchorbrowser"),
+          v.literal("demo_seed")
+        ),
+      })
+    ),
+  },
+  handler: async (ctx, args): Promise<{
+    productIds: Id<"products">[];
+    selectedProductId: Id<"products"> | null;
+    saved: Array<{
+      productId: Id<"products">;
+      productUrl: string;
+      kind: "match" | "dupe";
+    }>;
+  }> => {
+    const pin = await ctx.db.get("pins", args.pinId);
+    if (!pin || pin.roomId !== args.roomId) {
+      throw new Error("Pin does not belong to this room.");
+    }
+
+    const existing = await ctx.db
+      .query("products")
+      .withIndex("by_pin", (q) => q.eq("pinId", args.pinId))
+      .take(100);
+    const keptSelected = existing.find(
+      (product) => product._id === pin.selectedProductId
+    );
+    for (const product of existing) {
+      if (keptSelected && product._id === keptSelected._id) continue;
+      await ctx.db.delete("products", product._id);
+    }
+
+    const now = Date.now();
+    const saved: Array<{
+      productId: Id<"products">;
+      productUrl: string;
+      kind: "match" | "dupe";
+    }> = [];
+    for (const item of args.products) {
+      if (!Number.isFinite(item.priceUsd) || item.priceUsd <= 0) continue;
+      if (!isHttpUrl(item.productUrl)) continue;
+      const doc: {
+        pinId: Id<"pins">;
+        roomId: Id<"rooms">;
+        kind: "match" | "dupe";
+        tier: "budget" | "balanced" | "designer";
+        title: string;
+        storeName: string;
+        productUrl: string;
+        imageUrl?: string;
+        priceUsd: number;
+        originalPriceText?: string;
+        inStock?: boolean;
+        rentFriendly?: boolean;
+        dimensions?: string;
+        savingsPercent?: number;
+        sourceProvider: "firecrawl" | "anchorbrowser" | "demo_seed";
+        createdAt: number;
+      } = {
+        pinId: args.pinId,
+        roomId: args.roomId,
+        kind: item.kind,
+        tier: item.tier,
+        title: item.title.slice(0, 180),
+        storeName: item.storeName.slice(0, 60),
+        productUrl: item.productUrl.slice(0, 1000),
+        priceUsd: Math.round(item.priceUsd * 100) / 100,
+        sourceProvider: item.sourceProvider,
+        createdAt: now,
+      };
+      if (item.imageUrl) doc.imageUrl = item.imageUrl.slice(0, 1000);
+      if (item.originalPriceText) {
+        doc.originalPriceText = item.originalPriceText.slice(0, 60);
+      }
+      if (item.inStock !== undefined) doc.inStock = item.inStock;
+      if (item.rentFriendly !== undefined) doc.rentFriendly = item.rentFriendly;
+      if (item.dimensions) doc.dimensions = item.dimensions.slice(0, 90);
+      if (item.savingsPercent !== undefined) {
+        doc.savingsPercent = Math.max(0, Math.round(item.savingsPercent));
+      }
+      const insertedId = await ctx.db.insert("products", doc);
+      saved.push({
+        productId: insertedId,
+        productUrl: doc.productUrl,
+        kind: item.kind,
+      });
+    }
+
+    const productIds = saved.map((entry) => entry.productId);
+    let selectedProductId: Id<"products"> | null = keptSelected?._id ?? null;
+    if (!selectedProductId && saved.length > 0) {
+      const firstMatch = saved.find((entry) => entry.kind === "match");
+      selectedProductId = firstMatch?.productId ?? saved[0].productId;
+    }
+
+    if (productIds.length > 0 && !keptSelected && selectedProductId) {
+      await ctx.db.patch("pins", args.pinId, {
+        sourcingStatus: "ready",
+        selectedProductId,
+      });
+    } else {
+      await ctx.db.patch("pins", args.pinId, {
+        sourcingStatus: "ready",
+      });
+    }
+    return { productIds, selectedProductId, saved };
+  },
+});
+
+/**
+ * Internal: load a product with its pin and room for verification actions.
+ */
+export const getProductContext = internalQuery({
+  args: { productId: v.id("products") },
+  handler: async (ctx, args) => {
+    const product = await ctx.db.get("products", args.productId);
+    if (!product) return null;
+    const pin = await ctx.db.get("pins", product.pinId);
+    const room = await ctx.db.get("rooms", product.roomId);
+    if (!pin || !room) return null;
+    return { product, pin, room };
+  },
+});
+
+/**
+ * Internal: record a completed live verification on the product row.
+ */
+export const markProductVerified = internalMutation({
+  args: {
+    productId: v.id("products"),
+    verifiedAt: v.number(),
+    inStock: v.optional(v.boolean()),
+    verifiedScreenshotUrl: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const product = await ctx.db.get("products", args.productId);
+    if (!product) return null;
+    const patch: {
+      verifiedAt: number;
+      inStock?: boolean;
+      verifiedScreenshotUrl?: string;
+    } = { verifiedAt: args.verifiedAt };
+    if (args.inStock !== undefined) patch.inStock = args.inStock;
+    if (args.verifiedScreenshotUrl) {
+      patch.verifiedScreenshotUrl = args.verifiedScreenshotUrl.slice(0, 1000);
+    }
+    await ctx.db.patch("products", args.productId, patch);
+    return null;
+  },
+});

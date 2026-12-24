@@ -1,0 +1,289 @@
+import { v } from "convex/values";
+import {
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+} from "./_generated/server";
+import type { Doc, Id } from "./_generated/dataModel";
+
+const SUPPORTED_CURRENCIES = [
+  "USD",
+  "IDR",
+  "EUR",
+  "GBP",
+  "SGD",
+  "AUD",
+  "JPY",
+  "KRW",
+  "CNY",
+];
+
+const MAX_BUDGET_USD = 1_000_000;
+
+function slugify(input: string): string {
+  const slug = input
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+  return slug || "room";
+}
+
+function canViewRoom(
+  room: Doc<"rooms">,
+  subject?: string
+): boolean {
+  if (room.isDemo || room.isPublic) return true;
+  if (!subject) return false;
+  return (
+    room.ownerId === subject || room.collaboratorIds.includes(subject)
+  );
+}
+
+function normalizeCurrency(input?: string): string {
+  const code = (input ?? "USD").trim().toUpperCase();
+  return SUPPORTED_CURRENCIES.includes(code) ? code : "USD";
+}
+
+function validateBudget(input?: number): number | undefined {
+  if (input === undefined) return undefined;
+  if (!Number.isFinite(input) || input <= 0 || input > MAX_BUDGET_USD) {
+    throw new Error(
+      `budgetLimitUsd must be between 1 and ${MAX_BUDGET_USD}.`
+    );
+  }
+  return Math.round(input * 100) / 100;
+}
+
+export const listDemoRooms = query({
+  args: {},
+  handler: async (ctx) => {
+    return await ctx.db
+      .query("rooms")
+      .withIndex("by_demo", (q) => q.eq("isDemo", true))
+      .order("asc")
+      .take(20);
+  },
+});
+
+export const listMyRooms = query({
+  args: {},
+  handler: async (ctx) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return [];
+    return await ctx.db
+      .query("rooms")
+      .withIndex("by_owner", (q) => q.eq("ownerId", identity.subject))
+      .order("desc")
+      .take(50);
+  },
+});
+
+export const getRoomBySlug = query({
+  args: { slug: v.string() },
+  handler: async (ctx, args) => {
+    const slug = args.slug.trim().toLowerCase();
+    if (!slug) return null;
+    const room = await ctx.db
+      .query("rooms")
+      .withIndex("by_slug", (q) => q.eq("slug", slug))
+      .first();
+    if (!room) return null;
+    const identity = await ctx.auth.getUserIdentity();
+    if (!canViewRoom(room, identity?.subject)) {
+      throw new Error("Not authorized to view this room.");
+    }
+    return room;
+  },
+});
+
+export const createRoom = mutation({
+  args: {
+    title: v.string(),
+    slug: v.optional(v.string()),
+    mode: v.union(v.literal("sourcing"), v.literal("staging")),
+    imageStorageId: v.optional(v.id("_storage")),
+    imageUrl: v.optional(v.string()),
+    ownerName: v.optional(v.string()),
+    currency: v.optional(v.string()),
+    budgetLimitUsd: v.optional(v.number()),
+  },
+  handler: async (ctx, args): Promise<Id<"rooms">> => {
+    const title = args.title.replace(/\s+/g, " ").trim();
+    if (title.length < 2 || title.length > 120) {
+      throw new Error("Room title must be between 2 and 120 characters.");
+    }
+
+    let imageUrl = args.imageUrl?.trim() ?? "";
+    if (!imageUrl && args.imageStorageId) {
+      imageUrl = (await ctx.storage.getUrl(args.imageStorageId)) ?? "";
+    }
+    if (!imageUrl) {
+      throw new Error("A room image is required (imageStorageId or imageUrl).");
+    }
+
+    const identity = await ctx.auth.getUserIdentity();
+    const baseSlug = slugify(args.slug?.trim() || title);
+    let slug = baseSlug;
+    for (let attempt = 1; attempt <= 25; attempt += 1) {
+      const existing = await ctx.db
+        .query("rooms")
+        .withIndex("by_slug", (q) => q.eq("slug", slug))
+        .first();
+      if (!existing) break;
+      slug = `${baseSlug}-${attempt + 1}`;
+    }
+
+    const now = Date.now();
+    const budgetLimitUsd = validateBudget(args.budgetLimitUsd);
+    const doc: {
+      slug: string;
+      title: string;
+      mode: "sourcing" | "staging";
+      isDemo: boolean;
+      isPublic: boolean;
+      ownerId?: string;
+      ownerName?: string;
+      collaboratorIds: string[];
+      imageStorageId?: Id<"_storage">;
+      imageUrl: string;
+      scanStatus: "idle";
+      currency: string;
+      budgetLimitUsd?: number;
+      createdAt: number;
+      updatedAt: number;
+    } = {
+      slug,
+      title,
+      mode: args.mode,
+      isDemo: false,
+      isPublic: true,
+      collaboratorIds: [],
+      imageUrl,
+      scanStatus: "idle",
+      currency: normalizeCurrency(args.currency),
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (identity?.subject) doc.ownerId = identity.subject;
+    const ownerName = args.ownerName?.trim() || identity?.name;
+    if (ownerName) doc.ownerName = ownerName.slice(0, 80);
+    if (args.imageStorageId) doc.imageStorageId = args.imageStorageId;
+    if (budgetLimitUsd !== undefined) doc.budgetLimitUsd = budgetLimitUsd;
+
+    return await ctx.db.insert("rooms", doc);
+  },
+});
+
+export const generateUploadUrl = mutation({
+  args: {},
+  handler: async (ctx) => {
+    return await ctx.storage.generateUploadUrl();
+  },
+});
+
+export const updateRoomSettings = mutation({
+  args: {
+    roomId: v.id("rooms"),
+    title: v.optional(v.string()),
+    currency: v.optional(v.string()),
+    budgetLimitUsd: v.optional(v.number()),
+    isPublic: v.optional(v.boolean()),
+    roomStyleSummary: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) {
+      throw new Error("Sign in to update room settings.");
+    }
+    const room = await ctx.db.get("rooms", args.roomId);
+    if (!room) throw new Error("Room not found.");
+    if (room.isDemo) throw new Error("Demo rooms cannot be edited.");
+    if (room.ownerId !== identity.subject) {
+      throw new Error("Only the room owner can change settings.");
+    }
+
+    const patch: {
+      updatedAt: number;
+      title?: string;
+      currency?: string;
+      budgetLimitUsd?: number;
+      isPublic?: boolean;
+      roomStyleSummary?: string;
+    } = { updatedAt: Date.now() };
+
+    if (args.title !== undefined) {
+      const title = args.title.replace(/\s+/g, " ").trim();
+      if (title.length < 2 || title.length > 120) {
+        throw new Error("Room title must be between 2 and 120 characters.");
+      }
+      patch.title = title;
+    }
+    if (args.currency !== undefined) {
+      patch.currency = normalizeCurrency(args.currency);
+    }
+    if (args.budgetLimitUsd !== undefined) {
+      patch.budgetLimitUsd = validateBudget(args.budgetLimitUsd);
+    }
+    if (args.isPublic !== undefined) {
+      patch.isPublic = args.isPublic;
+    }
+    if (args.roomStyleSummary !== undefined) {
+      patch.roomStyleSummary = args.roomStyleSummary.trim().slice(0, 400);
+    }
+
+    await ctx.db.patch("rooms", args.roomId, patch);
+    return args.roomId;
+  },
+});
+
+/**
+ * Internal: read a room (including imageStorageId) for server actions.
+ */
+export const getRoomForScan = internalQuery({
+  args: { roomId: v.id("rooms") },
+  handler: async (ctx, args) => {
+    return await ctx.db.get("rooms", args.roomId);
+  },
+});
+
+/**
+ * Internal: update room scan status / style summary from actions.
+ */
+export const setRoomScanState = internalMutation({
+  args: {
+    roomId: v.id("rooms"),
+    scanStatus: v.union(
+      v.literal("idle"),
+      v.literal("scanning"),
+      v.literal("ready"),
+      v.literal("error")
+    ),
+    scanError: v.optional(v.string()),
+    roomStyleSummary: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const room = await ctx.db.get("rooms", args.roomId);
+    if (!room) throw new Error("Room not found.");
+    const patch: {
+      scanStatus: "idle" | "scanning" | "ready" | "error";
+      scanError?: string;
+      roomStyleSummary?: string;
+      updatedAt: number;
+    } = {
+      scanStatus: args.scanStatus,
+      updatedAt: Date.now(),
+    };
+    if (args.scanError !== undefined) {
+      patch.scanError = args.scanError.slice(0, 400);
+    }
+    if (args.roomStyleSummary !== undefined) {
+      patch.roomStyleSummary = args.roomStyleSummary.slice(0, 400);
+    }
+    await ctx.db.patch("rooms", args.roomId, patch);
+    return null;
+  },
+});

@@ -1,0 +1,615 @@
+"use client";
+
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
+import {
+  ArrowLeft,
+  Eye,
+  Loader2,
+  Plus,
+  ScanLine,
+  X,
+} from "lucide-react";
+import Link from "next/link";
+import { useEffect, useMemo, useState } from "react";
+import type { Id } from "@convex/_generated/dataModel";
+import { AuthControls } from "@/components/auth/AuthControls";
+import { BudgetBar } from "@/components/budget/BudgetBar";
+import type {
+  PinWithProducts,
+  ProductDoc,
+} from "@/components/convex/functions";
+import { useBarongMutations, useRoomDetail } from "@/components/convex/hooks";
+import { LiveProofModal, type VerificationView } from "@/components/studio/LiveProofModal";
+import { ProductRail } from "@/components/studio/ProductRail";
+import { RoomCanvas } from "@/components/studio/RoomCanvas";
+import { CategoryIcon, PIN_CATEGORIES } from "@/components/ui/CategoryIcon";
+import { cn } from "@/components/ui/cn";
+import { EmptyState } from "@/components/ui/EmptyState";
+import { CanvasSkeleton, ProductCardSkeleton, Skeleton } from "@/components/ui/Skeleton";
+import { captureBarongError, traceScan, traceSourcing, traceVerification } from "@/lib/sentry/trace";
+import {
+  SUPPORTED_CURRENCIES,
+  type CurrencyCode,
+} from "@/types/barong";
+
+/**
+ * Barong Room Workspace — editorial two-pane layout (zero chat bubbles):
+ * left = interactive RoomCanvas with pins + point-to-scan, right = live
+ * product rail with dupe swapping and Anchor Browser verification.
+ *
+ * Runs against the live Convex backend when configured; otherwise falls back
+ * to clearly-badged local preview fixtures with local-only interactions.
+ */
+
+type PendingPin = { xPercent: number; yPercent: number };
+
+const IDLE_VERIFICATION: VerificationView = { status: "idle" };
+
+export function StudioWorkspace({
+  slug,
+  initialPin,
+}: {
+  slug: string;
+  initialPin?: number;
+}) {
+  const { detail, isLoading, notFound, isLive } = useRoomDetail(slug);
+  const mutations = useBarongMutations();
+  const { user } = useAuth();
+
+  const [selectedPinId, setSelectedPinId] = useState<Id<"pins"> | null>(null);
+  const [currency, setCurrency] = useState<CurrencyCode>("USD");
+  const [localSelections, setLocalSelections] = useState<Record<string, string>>({});
+  const [localPins, setLocalPins] = useState<PinWithProducts[]>([]);
+  const [pendingPin, setPendingPin] = useState<PendingPin | null>(null);
+  const [pinLabel, setPinLabel] = useState("");
+  const [pinCategory, setPinCategory] = useState<string>("other");
+  const [scanning, setScanning] = useState(false);
+  const [searchingPinIds, setSearchingPinIds] = useState<ReadonlySet<string>>(new Set());
+  const [verifying, setVerifying] = useState<{
+    product: ProductDoc;
+    view: VerificationView;
+  } | null>(null);
+  const [votedProductIds, setVotedProductIds] = useState<ReadonlySet<string>>(new Set());
+  const [notice, setNotice] = useState<string | null>(null);
+  const [mobileTab, setMobileTab] = useState<"canvas" | "products">("canvas");
+
+  const room = detail?.room ?? null;
+  const pins = useMemo(() => {
+    const base = detail?.pins ?? [];
+    return [...base, ...localPins].sort((a, b) => a.pinNumber - b.pinNumber);
+  }, [detail, localPins]);
+
+  const selectedPin = pins.find((p) => p._id === selectedPinId) ?? null;
+
+  // Select the initial pin (?pin=N) or the first pin once the room loads.
+  useEffect(() => {
+    if (pins.length === 0) return;
+    setSelectedPinId((current) => {
+      if (current && pins.some((p) => p._id === current)) return current;
+      const fromParam =
+        initialPin !== undefined
+          ? pins.find((p) => p.pinNumber === initialPin)
+          : undefined;
+      return (fromParam ?? pins[0])._id;
+    });
+  }, [pins, initialPin]);
+
+  // Adopt the room's currency once loaded.
+  useEffect(() => {
+    if (!room) return;
+    if (SUPPORTED_CURRENCIES.includes(room.currency as CurrencyCode)) {
+      setCurrency(room.currency as CurrencyCode);
+    }
+  }, [room]);
+
+  const effectiveSelectedProductId = (pin: PinWithProducts): Id<"products"> | null => {
+    const local = localSelections[pin._id];
+    return (local as Id<"products"> | undefined) ?? pin.selectedProductId ?? null;
+  };
+
+  const selectedProducts = useMemo(
+    () =>
+      pins
+        .map((pin) => {
+          const id = effectiveSelectedProductId(pin);
+          return pin.products.find((p) => p._id === id) ?? null;
+        })
+        .filter((p): p is ProductDoc => p !== null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pins, localSelections]
+  );
+
+  const voterKey = user?.id ?? "guest";
+
+  if (isLoading) {
+    return (
+      <main className="mx-auto max-w-7xl px-5 py-8">
+        <Skeleton className="h-6 w-48" />
+        <Skeleton className="mt-4 h-16 w-full rounded-2xl" />
+        <div className="mt-6 grid gap-6 lg:grid-cols-[1fr_420px]">
+          <CanvasSkeleton />
+          <div className="flex flex-col gap-3">
+            <ProductCardSkeleton />
+            <ProductCardSkeleton />
+            <ProductCardSkeleton />
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  if (notFound || !room) {
+    return (
+      <main className="mx-auto flex min-h-screen max-w-2xl flex-col items-center justify-center px-5 py-16">
+        <EmptyState
+          tone="error"
+          title="Room not found"
+          description={`No room answers to “${slug}”. It may have been removed, or the backend has not been seeded yet.`}
+          action={
+            <Link
+              href="/"
+              className="rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-[#18120d] transition hover:bg-white/90"
+            >
+              Back to demo rooms
+            </Link>
+          }
+        />
+      </main>
+    );
+  }
+
+  const handleCurrencyChange = (next: CurrencyCode) => {
+    setCurrency(next);
+    if (!isLive) return;
+    mutations
+      .updateRoomSettings({ roomId: room._id, currency: next })
+      .catch((err: unknown) => captureBarongError(err, { action: "update-currency" }));
+  };
+
+  const handleScanRoom = () => {
+    if (!isLive) {
+      setNotice("Preview mode — start `npx convex dev` to run a live Mistral Vision scan.");
+      return;
+    }
+    setScanning(true);
+    setNotice(null);
+    traceScan("scan-room", () => mutations.scanRoom({ roomId: room._id }))
+      .catch((err: unknown) => {
+        captureBarongError(err, { action: "scan-room", roomId: room._id });
+        setNotice(err instanceof Error ? err.message : "Scan failed to start.");
+      })
+      .finally(() => setScanning(false));
+  };
+
+  const handleCanvasClick = (xPercent: number, yPercent: number) => {
+    setPendingPin({ xPercent, yPercent });
+    setPinLabel("");
+    setPinCategory("other");
+  };
+
+  const handleAddPin = () => {
+    if (!pendingPin) return;
+    const label = pinLabel.trim();
+    if (label.length < 2) {
+      setNotice("Give the pinned piece a label (at least 2 characters).");
+      return;
+    }
+    if (!isLive) {
+      // Preview mode: add the pin locally so the flow stays demoable.
+      const newPin: PinWithProducts = {
+        _id: `local-pin-${Date.now()}` as Id<"pins">,
+        _creationTime: Date.now(),
+        roomId: room._id,
+        pinNumber: pins.length + 1,
+        label,
+        category: pinCategory,
+        xPercent: pendingPin.xPercent,
+        yPercent: pendingPin.yPercent,
+        searchQuery: label,
+        sourcingStatus: "pending",
+        createdAt: Date.now(),
+        products: [],
+      };
+      setLocalPins((current) => [...current, newPin]);
+      setSelectedPinId(newPin._id);
+      setPendingPin(null);
+      setNotice("Pin added locally (preview mode) — connect Convex to persist & source it.");
+      return;
+    }
+    traceScan("point-to-scan", () =>
+      mutations.addManualPin({
+        roomId: room._id,
+        label,
+        category: pinCategory,
+        xPercent: pendingPin.xPercent,
+        yPercent: pendingPin.yPercent,
+        searchQuery: label,
+      })
+    )
+      .then((pinId) => {
+        setSelectedPinId(pinId);
+        setPendingPin(null);
+      })
+      .catch((err: unknown) => {
+        captureBarongError(err, { action: "add-manual-pin" });
+        setNotice(err instanceof Error ? err.message : "Could not add the pin.");
+      });
+  };
+
+  const handleSelectProduct = (product: ProductDoc) => {
+    const pin = pins.find((p) => p.products.some((prod) => prod._id === product._id));
+    if (!pin) return;
+    setLocalSelections((current) => ({ ...current, [pin._id]: product._id }));
+    if (!isLive) return;
+    traceSourcing("select-product", () =>
+      mutations.selectProductForPin({ pinId: pin._id, productId: product._id })
+    ).catch((err: unknown) => {
+      captureBarongError(err, { action: "select-product" });
+      setNotice(err instanceof Error ? err.message : "Could not select that product.");
+    });
+  };
+
+  const handleFindDupe = (pin: PinWithProducts) => {
+    if (!isLive) {
+      setNotice("Preview mode — dupe sourcing needs the live Firecrawl + Mastra pipeline.");
+      return;
+    }
+    setSearchingPinIds((current) => new Set(current).add(pin._id));
+    // The public sourcing trigger is room-scoped (runMastraSourcing); results
+    // stream back into every pin via the live products query.
+    traceSourcing("find-cheaper-dupes", () =>
+      mutations.runMastraSourcing({ roomId: room._id })
+    )
+      .catch((err: unknown) => {
+        captureBarongError(err, { action: "find-dupes", pinId: pin._id });
+        setNotice(err instanceof Error ? err.message : "Dupe search failed to start.");
+      })
+      .finally(() => {
+        setSearchingPinIds((current) => {
+          const next = new Set(current);
+          next.delete(pin._id);
+          return next;
+        });
+      });
+  };
+
+  const handleScanPoint = () => {
+    if (!pendingPin) return;
+    if (!isLive) {
+      setNotice("Preview mode — point-to-scan needs the live Mistral Vision pipeline.");
+      return;
+    }
+    setScanning(true);
+    traceScan("point-to-scan", () =>
+      mutations.scanPoint({
+        roomId: room._id,
+        xPercent: pendingPin.xPercent,
+        yPercent: pendingPin.yPercent,
+      })
+    )
+      .then((result) => {
+        setSelectedPinId(result.pinId);
+        setPendingPin(null);
+        setMobileTab("products");
+      })
+      .catch((err: unknown) => {
+        captureBarongError(err, { action: "scan-point" });
+        setNotice(err instanceof Error ? err.message : "Point-to-scan failed.");
+      })
+      .finally(() => setScanning(false));
+  };
+
+  const handleVerify = (product: ProductDoc) => {
+    if (!isLive) {
+      if (product.verifiedAt) {
+        setVerifying({ product, view: { status: "completed" } });
+      } else {
+        setNotice("Preview mode — live Anchor Browser verification needs the Convex backend.");
+      }
+      return;
+    }
+    setVerifying({ product, view: { status: "running" } });
+    traceVerification("verify-live-price", () =>
+      mutations.verifyProductLive({ productId: product._id })
+    )
+      .then((result) => {
+        setVerifying({
+          product,
+          view: {
+            status: result.status === "failed" ? "failed" : "completed",
+            livePriceUsd: result.livePriceUsd,
+            inStock: result.inStock,
+            screenshotUrl: result.screenshotUrl,
+            errorMessage: result.error,
+          },
+        });
+      })
+      .catch((err: unknown) => {
+        captureBarongError(err, { action: "verify-live", productId: product._id });
+        setVerifying({
+          product,
+          view: {
+            status: "failed",
+            errorMessage: err instanceof Error ? err.message : "Verification failed.",
+          },
+        });
+      });
+  };
+
+  const handleVote = (product: ProductDoc) => {
+    setVotedProductIds((current) => {
+      const next = new Set(current);
+      if (next.has(product._id)) next.delete(product._id);
+      else next.add(product._id);
+      return next;
+    });
+    if (!isLive) return;
+    mutations
+      .toggleVote({ roomId: room._id, productId: product._id, voterKey })
+      .catch((err: unknown) => captureBarongError(err, { action: "toggle-vote" }));
+  };
+
+  const railPin = selectedPin
+    ? searchingPinIds.has(selectedPin._id)
+      ? { ...selectedPin, sourcingStatus: "searching" as const }
+      : selectedPin
+    : null;
+
+  return (
+    <main className="mx-auto max-w-7xl px-4 py-6 md:px-8">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <Link
+            href="/"
+            aria-label="Back to homepage"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/15 text-white/70 transition hover:bg-white/10 hover:text-white"
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          </Link>
+          <div className="min-w-0">
+            <h1 className="truncate text-lg font-semibold text-white md:text-xl">
+              {room.title}
+            </h1>
+            <p className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-white/50">
+              <span className="rounded-full border border-white/15 px-2 py-0.5 uppercase tracking-wider">
+                {room.mode}
+              </span>
+              {!isLive ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-[#c9a25e]/40 bg-[#c9a25e]/10 px-2 py-0.5 text-[#e8c98a]">
+                  <Eye className="h-3 w-3" aria-hidden="true" />
+                  Preview data
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-emerald-300">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" />
+                  Live via Convex
+                </span>
+              )}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <AuthControls />
+          <button
+            type="button"
+            onClick={handleScanRoom}
+            disabled={scanning}
+            title={
+              isLive
+                ? "Re-run the Mistral Vision scan for this room"
+                : "Connect the Convex backend to scan"
+            }
+            className="inline-flex items-center gap-1.5 rounded-full border border-[#c9a25e]/40 bg-[#c9a25e]/10 px-4 py-2 text-xs font-semibold text-[#e8c98a] transition hover:bg-[#c9a25e]/20 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {scanning ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <ScanLine className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            {scanning ? "Scanning…" : "Scan room"}
+          </button>
+        </div>
+      </div>
+
+      {/* Budget bar */}
+      <BudgetBar
+        room={room}
+        products={selectedProducts}
+        currency={currency}
+        onCurrencyChange={handleCurrencyChange}
+        className="mt-4"
+      />
+
+      {/* Notice banner */}
+      {notice ? (
+        <div
+          role="status"
+          className="mt-4 flex items-start justify-between gap-3 rounded-2xl border border-[#c9a25e]/40 bg-[#c9a25e]/10 px-4 py-3 text-xs text-[#e8c98a]"
+        >
+          <p className="leading-relaxed">{notice}</p>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            aria-label="Dismiss notice"
+            className="shrink-0 text-[#e8c98a]/70 transition hover:text-[#e8c98a]"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
+
+      {/* Mobile tab switcher */}
+      <div className="mt-4 flex gap-2 lg:hidden" role="tablist" aria-label="Workspace panes">
+        {(["canvas", "products"] as const).map((tab) => (
+          <button
+            key={tab}
+            type="button"
+            role="tab"
+            aria-selected={mobileTab === tab}
+            onClick={() => setMobileTab(tab)}
+            className={cn(
+              "flex-1 rounded-full border px-4 py-2 text-xs font-semibold capitalize transition",
+              mobileTab === tab
+                ? "border-white bg-white text-[#18120d]"
+                : "border-white/15 text-white/60"
+            )}
+          >
+            {tab === "canvas" ? "Room canvas" : `Products${selectedPin ? ` (${selectedPin.products.length})` : ""}`}
+          </button>
+        ))}
+      </div>
+
+      {/* Two-pane editorial layout */}
+      <div className="mt-4 grid gap-6 lg:grid-cols-[1fr_420px]">
+        {/* Left pane: RoomCanvas + point-to-scan form */}
+        <section className={cn(mobileTab === "canvas" ? "block" : "hidden", "lg:block")}>
+          <RoomCanvas
+            room={room}
+            pins={pins}
+            selectedPinId={selectedPinId}
+            onSelectPin={(pinId) => {
+              setSelectedPinId(pinId);
+              setMobileTab("products");
+            }}
+            onCanvasClick={handleCanvasClick}
+          />
+
+          {/* Point-to-Scan / staging pin form */}
+          {pendingPin ? (
+            <div className="animate-rise-in mt-4 rounded-2xl border border-[#c9a25e]/40 bg-[#18120d]/80 p-4 backdrop-blur-md">
+              <div className="flex items-center justify-between">
+                <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+                  <Plus className="h-4 w-4 text-[#c9a25e]" aria-hidden="true" />
+                  {room.mode === "staging" ? "Stage this piece" : "Pin this piece"}
+                  <span className="text-[11px] font-normal text-white/45">
+                    at {pendingPin.xPercent}% / {pendingPin.yPercent}%
+                  </span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setPendingPin(null)}
+                  aria-label="Cancel pin"
+                  className="text-white/50 transition hover:text-white"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="mt-3 grid gap-3 sm:grid-cols-[1fr_160px]">
+                <input
+                  type="text"
+                  value={pinLabel}
+                  onChange={(event) => setPinLabel(event.target.value)}
+                  placeholder="e.g. Woven rattan pendant lamp"
+                  maxLength={80}
+                  className="w-full rounded-xl border border-white/15 bg-[#0f0c09] px-3 py-2 text-sm text-white placeholder:text-white/30 focus:border-[#c9a25e] focus:outline-none"
+                />
+                <select
+                  value={pinCategory}
+                  onChange={(event) => setPinCategory(event.target.value)}
+                  aria-label="Piece category"
+                  className="w-full rounded-xl border border-white/15 bg-[#0f0c09] px-3 py-2 text-sm capitalize text-white focus:border-[#c9a25e] focus:outline-none"
+                >
+                  {PIN_CATEGORIES.map((category) => (
+                    <option key={category} value={category}>
+                      {category}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                {isLive && room.mode === "sourcing" ? (
+                  <button
+                    type="button"
+                    onClick={handleScanPoint}
+                    disabled={scanning}
+                    title="Let Mistral Vision identify the piece at this exact spot and source it"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[#c9a25e]/50 bg-[#c9a25e]/15 px-4 py-2 text-xs font-semibold text-[#e8c98a] transition hover:bg-[#c9a25e]/25 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {scanning ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <ScanLine className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    Scan this spot with Vision
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={handleAddPin}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-semibold text-[#18120d] transition hover:bg-white/90"
+                >
+                  <CategoryIcon category={pinCategory} className="h-3.5 w-3.5" />
+                  {isLive ? "Add pin manually" : "Add pin (preview)"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingPin(null)}
+                  className="rounded-full border border-white/15 px-4 py-2 text-xs text-white/60 transition hover:bg-white/10"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Pin chips for quick switching */}
+          {pins.length > 0 ? (
+            <div className="mt-4 flex flex-wrap gap-2">
+              {pins.map((pin) => (
+                <button
+                  key={pin._id}
+                  type="button"
+                  onClick={() => setSelectedPinId(pin._id)}
+                  aria-pressed={selectedPinId === pin._id}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-medium transition",
+                    selectedPinId === pin._id
+                      ? "border-[#c9a25e]/60 bg-[#c9a25e]/15 text-[#e8c98a]"
+                      : "border-white/15 text-white/60 hover:bg-white/5 hover:text-white"
+                  )}
+                >
+                  <span className="font-bold">
+                    {String(pin.pinNumber).padStart(2, "0")}
+                  </span>
+                  {pin.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </section>
+
+        {/* Right pane: product rail */}
+        <section
+          className={cn(mobileTab === "products" ? "block" : "hidden", "lg:block")}
+          aria-label="Sourced products"
+        >
+          <ProductRail
+            pin={railPin}
+            currency={currency}
+            isLive={isLive}
+            selectedProductId={
+              selectedPin ? effectiveSelectedProductId(selectedPin) : null
+            }
+            verifyingProductId={verifying?.product._id ?? null}
+            votedProductIds={votedProductIds}
+            onSelectProduct={handleSelectProduct}
+            onVerify={handleVerify}
+            onVote={handleVote}
+            onFindDupe={handleFindDupe}
+            onSwapDupe={handleSelectProduct}
+          />
+        </section>
+      </div>
+
+      {/* Live Store Proof modal */}
+      <LiveProofModal
+        open={verifying !== null}
+        onClose={() => setVerifying(null)}
+        product={verifying?.product ?? null}
+        currency={currency}
+        verification={verifying?.view ?? IDLE_VERIFICATION}
+      />
+    </main>
+  );
+}

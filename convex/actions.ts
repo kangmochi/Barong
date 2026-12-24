@@ -1,0 +1,851 @@
+"use node";
+
+import { v } from "convex/values";
+import { action, internalAction, type ActionCtx } from "./_generated/server";
+import { internal } from "./_generated/api";
+import type { Doc, Id } from "./_generated/dataModel";
+import type { SourcedProduct } from "../src/types/barong";
+import { scanPointInRoom, scanRoomImage } from "../src/lib/ai/mistral-vision";
+import {
+  findCheaperDupes,
+  sourceProductsForPin,
+  type DupeProduct,
+} from "../src/lib/ai/firecrawl";
+import { verifyProductListing } from "../src/lib/ai/anchor-browser";
+import {
+  rankDupesBySavings,
+  runBarongSourcingWorkflow,
+  type SourcingWorkflowOutput,
+} from "../src/lib/ai/mastra-agent";
+
+const RATE_LIMITS = {
+  vision_scan: { limit: 12, windowMs: 60 * 60 * 1000 },
+  // Counts Firecrawl API calls: one pin sourcing = search + up to 2 deep
+  // scrapes + dupe search = 4 calls. 60/h fits one 12-pin scan.
+  firecrawl_search: { limit: 60, windowMs: 60 * 60 * 1000 },
+  anchor_verify: { limit: 8, windowMs: 15 * 60 * 1000 },
+} as const;
+
+type RateAction = keyof typeof RATE_LIMITS;
+const SOURCING_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const FIRECRAWL_CALLS_PER_PIN = 4;
+const MAX_WORKFLOW_PINS = 6;
+
+/**
+ * Rate-limit key derived ONLY from server-verified identity. Guests share a
+ * single global bucket so rotating a client-supplied key cannot bypass limits.
+ */
+function rateLimitUserKey(subject?: string): string {
+  return subject ?? "guest:global";
+}
+
+interface ProductInsertPayload {
+  kind: "match" | "dupe";
+  tier: "budget" | "balanced" | "designer";
+  title: string;
+  storeName: string;
+  productUrl: string;
+  imageUrl?: string;
+  priceUsd: number;
+  originalPriceText?: string;
+  inStock?: boolean;
+  rentFriendly?: boolean;
+  dimensions?: string;
+  savingsPercent?: number;
+  sourceProvider: "firecrawl" | "anchorbrowser" | "demo_seed";
+}
+
+function errorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.slice(0, 380);
+}
+
+function normalizeQuery(query: string): string {
+  return query.toLowerCase().replace(/\s+/g, " ").trim().slice(0, 140);
+}
+
+function assertRoomAccess(
+  room: {
+    isDemo: boolean;
+    isPublic: boolean;
+    ownerId?: string;
+    collaboratorIds: string[];
+  },
+  subject?: string
+): void {
+  if (room.isDemo || room.isPublic) return;
+  if (!subject) {
+    throw new Error("Sign in to access this private room.");
+  }
+  if (room.ownerId !== subject && !room.collaboratorIds.includes(subject)) {
+    throw new Error("Not authorized to access this room.");
+  }
+}
+
+async function enforceRateLimit(
+  ctx: ActionCtx,
+  userKey: string,
+  limitAction: RateAction,
+  cost = 1
+): Promise<void> {
+  const config = RATE_LIMITS[limitAction];
+  const result: {
+    allowed: boolean;
+    remaining: number;
+    retryAfterMs: number;
+  } = await ctx.runMutation(internal.rateLimits.consumeRateLimit, {
+    userKey: userKey.slice(0, 200),
+    action: limitAction,
+    limit: config.limit,
+    windowMs: config.windowMs,
+    cost,
+  });
+  if (!result.allowed) {
+    const waitSeconds = Math.max(1, Math.ceil(result.retryAfterMs / 1000));
+    throw new Error(
+      `Rate limit reached for ${limitAction}. Try again in ${waitSeconds}s.`
+    );
+  }
+}
+
+async function resolveRoomImage(
+  ctx: ActionCtx,
+  room: Doc<"rooms">,
+  imageBase64?: string,
+  mimeType?: string
+): Promise<{ base64: string; mimeType: string }> {
+  const provided = imageBase64?.trim();
+  if (provided) {
+    return {
+      base64: provided,
+      mimeType: mimeType?.trim() || "image/jpeg",
+    };
+  }
+  if (room.imageStorageId) {
+    const blob = await ctx.storage.get(room.imageStorageId);
+    if (blob) {
+      const buffer = Buffer.from(await blob.arrayBuffer());
+      return {
+        base64: buffer.toString("base64"),
+        mimeType: mimeType?.trim() || blob.type || "image/jpeg",
+      };
+    }
+  }
+  throw new Error(
+    "Room has no uploaded image in Convex storage. Upload a room image first."
+  );
+}
+
+function toInsertPayload(
+  product: SourcedProduct | DupeProduct,
+  kind: "match" | "dupe"
+): ProductInsertPayload {
+  const payload: ProductInsertPayload = {
+    kind,
+    tier: product.tier,
+    title: product.title,
+    storeName: product.storeName,
+    productUrl: product.productUrl,
+    priceUsd: product.priceUsd,
+    sourceProvider: "firecrawl",
+  };
+  if (product.imageUrl) payload.imageUrl = product.imageUrl;
+  if (product.originalPriceText) {
+    payload.originalPriceText = product.originalPriceText;
+  }
+  if (product.inStock !== undefined) payload.inStock = product.inStock;
+  if (product.rentFriendly !== undefined) {
+    payload.rentFriendly = product.rentFriendly;
+  }
+  if (product.dimensions) payload.dimensions = product.dimensions;
+  if (
+    "savingsPercent" in product &&
+    typeof product.savingsPercent === "number"
+  ) {
+    payload.savingsPercent = product.savingsPercent;
+  }
+  return payload;
+}
+
+function pickPrimaryMatch(matches: SourcedProduct[]): SourcedProduct | undefined {
+  return (
+    matches.find((product) => product.tier === "balanced") ??
+    matches.find((product) => product.tier === "designer") ??
+    matches[0]
+  );
+}
+
+/**
+ * Scan a room photo with Mistral Vision, persist the pins, and schedule
+ * parallel Firecrawl sourcing for each pin.
+ */
+export const scanRoom = action({
+  args: {
+    roomId: v.id("rooms"),
+    imageBase64: v.optional(v.string()),
+    mimeType: v.optional(v.string()),
+  },
+  handler: async (
+    ctx,
+    args
+  ): Promise<{
+    roomId: Id<"rooms">;
+    roomStyleSummary: string;
+    isEmptyRoom: boolean;
+    pinIds: Id<"pins">[];
+    pinCount: number;
+  }> => {
+    const room = await ctx.runQuery(internal.rooms.getRoomForScan, {
+      roomId: args.roomId,
+    });
+    if (!room) throw new Error("Room not found.");
+
+    const identity = await ctx.auth.getUserIdentity();
+    assertRoomAccess(room, identity?.subject);
+    const userKey = rateLimitUserKey(identity?.subject);
+
+    await enforceRateLimit(ctx, userKey, "vision_scan");
+    await ctx.runMutation(internal.rooms.setRoomScanState, {
+      roomId: args.roomId,
+      scanStatus: "scanning",
+    });
+
+    try {
+      const image = await resolveRoomImage(
+        ctx,
+        room,
+        args.imageBase64,
+        args.mimeType
+      );
+      const scan = await scanRoomImage(image.base64, image.mimeType);
+
+      const pinPayload = scan.items.map((item) => ({
+        label: item.label,
+        category: item.category,
+        ...(item.styleNotes ? { styleNotes: item.styleNotes } : {}),
+        xPercent: item.xPercent,
+        yPercent: item.yPercent,
+        searchQuery: item.searchQuery,
+      }));
+      const pinIds: Id<"pins">[] = await ctx.runMutation(
+        internal.pins.applyScanResult,
+        {
+          roomId: args.roomId,
+          pins: pinPayload,
+          ...(scan.roomStyleSummary
+            ? { roomStyleSummary: scan.roomStyleSummary }
+            : {}),
+        }
+      );
+
+      for (const pinId of pinIds) {
+        await ctx.scheduler.runAfter(0, internal.actions.sourcePin, {
+          pinId,
+          userKey,
+        });
+      }
+
+      return {
+        roomId: args.roomId,
+        roomStyleSummary: scan.roomStyleSummary,
+        isEmptyRoom: scan.isEmptyRoom,
+        pinIds,
+        pinCount: pinIds.length,
+      };
+    } catch (error) {
+      await ctx.runMutation(internal.rooms.setRoomScanState, {
+        roomId: args.roomId,
+        scanStatus: "error",
+        scanError: errorMessage(error),
+      });
+      throw error;
+    }
+  },
+});
+
+/**
+ * Point-to-scan: identify or stage a single furniture piece at a clicked
+ * point (percent coordinates), then source products for it.
+ */
+export const scanPoint = action({
+  args: {
+    roomId: v.id("rooms"),
+    xPercent: v.number(),
+    yPercent: v.number(),
+    imageBase64: v.optional(v.string()),
+    mimeType: v.optional(v.string()),
+  },
+  handler: async (
+    ctx,
+    args
+  ): Promise<{
+    roomId: Id<"rooms">;
+    pinId: Id<"pins">;
+    item: {
+      label: string;
+      category: string;
+      styleNotes?: string;
+      searchQuery: string;
+      xPercent: number;
+      yPercent: number;
+    };
+  }> => {
+    const room = await ctx.runQuery(internal.rooms.getRoomForScan, {
+      roomId: args.roomId,
+    });
+    if (!room) throw new Error("Room not found.");
+
+    const identity = await ctx.auth.getUserIdentity();
+    assertRoomAccess(room, identity?.subject);
+    const userKey = rateLimitUserKey(identity?.subject);
+
+    await enforceRateLimit(ctx, userKey, "vision_scan");
+
+    const image = await resolveRoomImage(
+      ctx,
+      room,
+      args.imageBase64,
+      args.mimeType
+    );
+    const item = await scanPointInRoom(
+      image.base64,
+      image.mimeType,
+      args.xPercent,
+      args.yPercent
+    );
+
+    const pinId: Id<"pins"> = await ctx.runMutation(
+      internal.pins.insertSinglePin,
+      {
+        roomId: args.roomId,
+        label: item.label,
+        category: item.category,
+        ...(item.styleNotes ? { styleNotes: item.styleNotes } : {}),
+        xPercent: item.xPercent,
+        yPercent: item.yPercent,
+        searchQuery: item.searchQuery,
+      }
+    );
+
+    await ctx.scheduler.runAfter(0, internal.actions.sourcePin, {
+      pinId,
+      userKey,
+    });
+
+    const result: {
+      roomId: Id<"rooms">;
+      pinId: Id<"pins">;
+      item: {
+        label: string;
+        category: string;
+        styleNotes?: string;
+        searchQuery: string;
+        xPercent: number;
+        yPercent: number;
+      };
+    } = {
+      roomId: args.roomId,
+      pinId,
+      item: {
+        label: item.label,
+        category: item.category,
+        searchQuery: item.searchQuery,
+        xPercent: item.xPercent,
+        yPercent: item.yPercent,
+      },
+    };
+    if (item.styleNotes) result.item.styleNotes = item.styleNotes;
+    return result;
+  },
+});
+
+/**
+ * Source products for one pin. Checks the 24h scrapeCache first; on miss
+ * runs Firecrawl v2 store sourcing + cheaper dupe search and persists them.
+ */
+export const sourcePin = internalAction({
+  args: {
+    pinId: v.id("pins"),
+    userKey: v.optional(v.string()),
+  },
+  handler: async (
+    ctx,
+    args
+  ): Promise<{
+    pinId: Id<"pins">;
+    status: "ready" | "error";
+    productCount: number;
+    fromCache: boolean;
+  }> => {
+    const context = await ctx.runQuery(internal.pins.getPinForSourcing, {
+      pinId: args.pinId,
+    });
+    if (!context) {
+      return {
+        pinId: args.pinId,
+        status: "error",
+        productCount: 0,
+        fromCache: false,
+      };
+    }
+    const { pin } = context;
+    const userKey = args.userKey?.trim()?.slice(0, 160) || "guest:global";
+
+    try {
+      await enforceRateLimit(
+        ctx,
+        userKey,
+        "firecrawl_search",
+        FIRECRAWL_CALLS_PER_PIN
+      );
+    } catch {
+      await ctx.runMutation(internal.pins.setPinStatus, {
+        pinId: args.pinId,
+        sourcingStatus: "error",
+      });
+      return {
+        pinId: args.pinId,
+        status: "error",
+        productCount: 0,
+        fromCache: false,
+      };
+    }
+
+    await ctx.runMutation(internal.pins.setPinStatus, {
+      pinId: args.pinId,
+      sourcingStatus: "searching",
+    });
+
+    const cacheKey = `source:${normalizeQuery(pin.searchQuery)}`;
+
+    try {
+      let payload: { matches: SourcedProduct[]; dupes: DupeProduct[] } | null =
+        null;
+      let fromCache = false;
+
+      const cached = await ctx.runQuery(internal.cache.getScrapeCache, {
+        cacheKey,
+        now: Date.now(),
+      });
+      if (cached) {
+        try {
+          const parsed = JSON.parse(cached.resultsJson) as {
+            matches?: SourcedProduct[];
+            dupes?: DupeProduct[];
+          };
+          if (Array.isArray(parsed.matches) && Array.isArray(parsed.dupes)) {
+            payload = { matches: parsed.matches, dupes: parsed.dupes };
+            fromCache = true;
+          }
+        } catch {
+          payload = null;
+        }
+      }
+
+      if (!payload) {
+        const matches = await sourceProductsForPin(pin.searchQuery, {
+          limit: 4,
+          scrapeTop: 2,
+          maxResults: 6,
+        });
+        const primary = pickPrimaryMatch(matches);
+        let dupes: DupeProduct[] = [];
+        if (primary) {
+          try {
+            dupes = rankDupesBySavings(
+              await findCheaperDupes(
+                pin.label,
+                primary.priceUsd,
+                pin.styleNotes,
+                { limit: 4, maxResults: 4 }
+              )
+            );
+          } catch {
+            dupes = [];
+          }
+        }
+        payload = { matches, dupes };
+        await ctx.runMutation(internal.cache.setScrapeCache, {
+          cacheKey,
+          query: pin.searchQuery,
+          resultsJson: JSON.stringify(payload),
+          ttlMs: SOURCING_CACHE_TTL_MS,
+        });
+      }
+
+      const products: ProductInsertPayload[] = [
+        ...payload.matches.map((product) =>
+          toInsertPayload(product, "match")
+        ),
+        ...payload.dupes.map((product) => toInsertPayload(product, "dupe")),
+      ];
+
+      if (products.length === 0) {
+        await ctx.runMutation(internal.pins.setPinStatus, {
+          pinId: args.pinId,
+          sourcingStatus: "error",
+        });
+        return {
+          pinId: args.pinId,
+          status: "error",
+          productCount: 0,
+          fromCache,
+        };
+      }
+
+      await ctx.runMutation(internal.pins.storeSourcedProducts, {
+        pinId: args.pinId,
+        roomId: pin.roomId,
+        products,
+      });
+
+      return {
+        pinId: args.pinId,
+        status: "ready",
+        productCount: products.length,
+        fromCache,
+      };
+    } catch {
+      await ctx.runMutation(internal.pins.setPinStatus, {
+        pinId: args.pinId,
+        sourcingStatus: "error",
+      });
+      return {
+        pinId: args.pinId,
+        status: "error",
+        productCount: 0,
+        fromCache: false,
+      };
+    }
+  },
+});
+
+/**
+ * Verify a product listing live with Anchor Browser: checks live price and
+ * stock, stores the live screenshot in Convex File Storage, and records the
+ * browserVerifications row + products.verifiedAt.
+ */
+export const verifyProductLive = action({
+  args: {
+    productId: v.id("products"),
+  },
+  handler: async (
+    ctx,
+    args
+  ): Promise<{
+    status: "completed" | "failed";
+    verificationId: Id<"browserVerifications">;
+    productId: Id<"products">;
+    livePriceUsd?: number;
+    inStock?: boolean;
+    screenshotUrl?: string;
+    verifiedAt?: number;
+    error?: string;
+  }> => {
+    const context: {
+      product: Doc<"products">;
+      pin: Doc<"pins">;
+      room: Doc<"rooms">;
+    } | null = await ctx.runQuery(internal.pins.getProductContext, {
+      productId: args.productId,
+    });
+    if (!context) throw new Error("Product not found.");
+    const { product, room } = context;
+
+    const identity = await ctx.auth.getUserIdentity();
+    assertRoomAccess(room, identity?.subject);
+    const userKey = rateLimitUserKey(identity?.subject);
+
+    // Throws before any Anchor Browser credits are spent when limited.
+    await enforceRateLimit(ctx, userKey, "anchor_verify");
+
+    const verificationId: Id<"browserVerifications"> =
+      await ctx.runMutation(internal.verifications.createBrowserVerification, {
+        roomId: product.roomId,
+        productId: args.productId,
+        ...(identity?.subject
+          ? { requestedByUserId: identity.subject }
+          : {}),
+        targetUrl: product.productUrl,
+      });
+
+    try {
+      const live = await verifyProductListing(product.productUrl);
+      const bytes = Buffer.from(live.screenshotBase64, "base64");
+      const screenshotStorageId: Id<"_storage"> = await ctx.storage.store(
+        new Blob([bytes], { type: live.screenshotMimeType })
+      );
+      const screenshotUrl =
+        (await ctx.storage.getUrl(screenshotStorageId)) ?? undefined;
+
+      await ctx.runMutation(
+        internal.verifications.completeBrowserVerification,
+        {
+          verificationId,
+          screenshotStorageId,
+          ...(live.livePriceUsd !== undefined
+            ? { livePriceUsd: live.livePriceUsd }
+            : {}),
+          ...(live.inStock !== undefined ? { inStock: live.inStock } : {}),
+          ...(screenshotUrl ? { screenshotUrl } : {}),
+        }
+      );
+      await ctx.runMutation(internal.pins.markProductVerified, {
+        productId: args.productId,
+        verifiedAt: live.checkedAt,
+        ...(live.inStock !== undefined ? { inStock: live.inStock } : {}),
+        ...(screenshotUrl ? { verifiedScreenshotUrl: screenshotUrl } : {}),
+      });
+
+      const response: {
+        status: "completed";
+        verificationId: Id<"browserVerifications">;
+        productId: Id<"products">;
+        livePriceUsd?: number;
+        inStock?: boolean;
+        screenshotUrl?: string;
+        verifiedAt: number;
+      } = {
+        status: "completed",
+        verificationId,
+        productId: args.productId,
+        verifiedAt: live.checkedAt,
+      };
+      if (live.livePriceUsd !== undefined) {
+        response.livePriceUsd = live.livePriceUsd;
+      }
+      if (live.inStock !== undefined) response.inStock = live.inStock;
+      if (screenshotUrl) response.screenshotUrl = screenshotUrl;
+      return response;
+    } catch (error) {
+      const message = errorMessage(error);
+      await ctx.runMutation(internal.verifications.failBrowserVerification, {
+        verificationId,
+        errorMessage: message,
+      });
+      return {
+        status: "failed",
+        verificationId,
+        productId: args.productId,
+        error: message,
+      };
+    }
+  },
+});
+
+/**
+ * One-shot full pipeline using the Mastra workflow (vision -> sourcing ->
+ * dupe ranking -> budget optimization -> optional Anchor verification).
+ * Persists pins, products and verification results to Convex.
+ */
+export const runMastraSourcing = action({
+  args: {
+    roomId: v.id("rooms"),
+    imageBase64: v.optional(v.string()),
+    mimeType: v.optional(v.string()),
+    maxPins: v.optional(v.number()),
+    budgetLimitUsd: v.optional(v.number()),
+    verifyLive: v.optional(v.boolean()),
+  },
+  handler: async (
+    ctx,
+    args
+  ): Promise<{
+    roomId: Id<"rooms">;
+    roomStyleSummary: string;
+    isEmptyRoom: boolean;
+    pinIds: Id<"pins">[];
+    totalUsd: number;
+    withinBudget?: boolean;
+    verifiedCount: number;
+  }> => {
+    const room = await ctx.runQuery(internal.rooms.getRoomForScan, {
+      roomId: args.roomId,
+    });
+    if (!room) throw new Error("Room not found.");
+
+    const identity = await ctx.auth.getUserIdentity();
+    assertRoomAccess(room, identity?.subject);
+    const userKey = rateLimitUserKey(identity?.subject);
+
+    const requestedPins = Math.floor(args.maxPins ?? 4);
+    const maxPins = Math.min(
+      MAX_WORKFLOW_PINS,
+      Math.max(1, Number.isFinite(requestedPins) ? requestedPins : 4)
+    );
+
+    // Charge for the whole workflow up front: 1 vision scan, and Firecrawl
+    // calls for every pin (sourcing + dupes + deep scrapes).
+    await enforceRateLimit(ctx, userKey, "vision_scan");
+    await enforceRateLimit(
+      ctx,
+      userKey,
+      "firecrawl_search",
+      maxPins * FIRECRAWL_CALLS_PER_PIN
+    );
+    if (args.verifyLive) {
+      await enforceRateLimit(ctx, userKey, "anchor_verify");
+    }
+
+    await ctx.runMutation(internal.rooms.setRoomScanState, {
+      roomId: args.roomId,
+      scanStatus: "scanning",
+    });
+
+    try {
+      const image = await resolveRoomImage(
+        ctx,
+        room,
+        args.imageBase64,
+        args.mimeType
+      );
+      const output: SourcingWorkflowOutput = await runBarongSourcingWorkflow({
+        imageBase64: image.base64,
+        mimeType: image.mimeType,
+        maxPins,
+        ...(args.budgetLimitUsd !== undefined
+          ? { budgetLimitUsd: args.budgetLimitUsd }
+          : {}),
+        ...(args.verifyLive !== undefined
+          ? { verifyLive: args.verifyLive }
+          : {}),
+      });
+
+      const pinPayload = output.pins.map((pin) => ({
+        label: pin.item.label,
+        category: pin.item.category,
+        ...(pin.item.styleNotes
+          ? { styleNotes: pin.item.styleNotes }
+          : {}),
+        xPercent: pin.item.xPercent,
+        yPercent: pin.item.yPercent,
+        searchQuery: pin.item.searchQuery,
+      }));
+      const pinIds: Id<"pins">[] = await ctx.runMutation(
+        internal.pins.applyScanResult,
+        {
+          roomId: args.roomId,
+          pins: pinPayload,
+          ...(output.roomStyleSummary
+            ? { roomStyleSummary: output.roomStyleSummary }
+            : {}),
+        }
+      );
+
+      const savedByUrl = new Map<string, Id<"products">>();
+      for (let index = 0; index < output.pins.length; index += 1) {
+        const pinId = pinIds[index];
+        const pin = output.pins[index];
+        if (!pinId || !pin) continue;
+        const products: ProductInsertPayload[] = [
+          ...pin.matches.map((product) => toInsertPayload(product, "match")),
+          ...pin.dupes.map((product) => toInsertPayload(product, "dupe")),
+        ];
+        if (products.length === 0) {
+          await ctx.runMutation(internal.pins.setPinStatus, {
+            pinId,
+            sourcingStatus: "error",
+          });
+          continue;
+        }
+        const stored: {
+          productIds: Id<"products">[];
+          selectedProductId: Id<"products"> | null;
+          saved: Array<{
+            productId: Id<"products">;
+            productUrl: string;
+            kind: "match" | "dupe";
+          }>;
+        } = await ctx.runMutation(internal.pins.storeSourcedProducts, {
+          pinId,
+          roomId: args.roomId,
+          products,
+        });
+        for (const entry of stored.saved) {
+          savedByUrl.set(entry.productUrl, entry.productId);
+        }
+      }
+
+      let verifiedCount = 0;
+      for (const verified of output.verified ?? []) {
+        const productId = savedByUrl.get(verified.productUrl);
+        if (!productId) continue;
+        try {
+          const bytes = Buffer.from(verified.screenshotBase64, "base64");
+          const screenshotStorageId: Id<"_storage"> = await ctx.storage.store(
+            new Blob([bytes], { type: verified.screenshotMimeType })
+          );
+          const screenshotUrl =
+            (await ctx.storage.getUrl(screenshotStorageId)) ?? undefined;
+          const verificationId: Id<"browserVerifications"> =
+            await ctx.runMutation(
+              internal.verifications.createBrowserVerification,
+              {
+                roomId: args.roomId,
+                productId,
+                targetUrl: verified.productUrl,
+                ...(identity?.subject
+                  ? { requestedByUserId: identity.subject }
+                  : {}),
+              }
+            );
+          await ctx.runMutation(
+            internal.verifications.completeBrowserVerification,
+            {
+              verificationId,
+              screenshotStorageId,
+              ...(verified.livePriceUsd !== undefined
+                ? { livePriceUsd: verified.livePriceUsd }
+                : {}),
+              ...(verified.inStock !== undefined
+                ? { inStock: verified.inStock }
+                : {}),
+              ...(screenshotUrl ? { screenshotUrl } : {}),
+            }
+          );
+          await ctx.runMutation(internal.pins.markProductVerified, {
+            productId,
+            verifiedAt: verified.checkedAt,
+            ...(verified.inStock !== undefined
+              ? { inStock: verified.inStock }
+              : {}),
+            ...(screenshotUrl
+              ? { verifiedScreenshotUrl: screenshotUrl }
+              : {}),
+          });
+          verifiedCount += 1;
+        } catch {
+          // Best-effort verification persistence.
+        }
+      }
+
+      const summary: {
+        roomId: Id<"rooms">;
+        roomStyleSummary: string;
+        isEmptyRoom: boolean;
+        pinIds: Id<"pins">[];
+        totalUsd: number;
+        withinBudget?: boolean;
+        verifiedCount: number;
+      } = {
+        roomId: args.roomId,
+        roomStyleSummary: output.roomStyleSummary,
+        isEmptyRoom: output.isEmptyRoom,
+        pinIds,
+        totalUsd: output.totalUsd,
+        verifiedCount,
+      };
+      if (output.withinBudget !== undefined) {
+        summary.withinBudget = output.withinBudget;
+      }
+      return summary;
+    } catch (error) {
+      await ctx.runMutation(internal.rooms.setRoomScanState, {
+        roomId: args.roomId,
+        scanStatus: "error",
+        scanError: errorMessage(error),
+      });
+      throw error;
+    }
+  },
+});

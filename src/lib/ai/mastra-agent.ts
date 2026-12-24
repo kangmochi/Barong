@@ -1,0 +1,433 @@
+/**
+ * BARONG — Mastra Sourcing & Budget-Optimization Workflow
+ *
+ * Orchestrates the full pipeline with @mastra/core workflows:
+ *   Mistral Vision scan -> Firecrawl store sourcing -> Cheaper Dupe ranking
+ *   -> optional Anchor Browser live verification.
+ *
+ * Server-side only: uses the AI client modules (which read server env vars).
+ */
+import { createStep, createWorkflow } from "@mastra/core/workflows";
+import { z } from "zod";
+import {
+  SourcedProductSchema,
+  VisionPinItemSchema,
+  type SourcedProduct,
+  type VisionPinItem,
+} from "../../types/barong";
+import { scanRoomImage } from "./mistral-vision";
+import {
+  findCheaperDupes,
+  sourceProductsForPin,
+  type DupeProduct,
+} from "./firecrawl";
+import { verifyProductListing } from "./anchor-browser";
+
+const DupeProductSchema = SourcedProductSchema.extend({
+  savingsPercent: z.number(),
+});
+
+const WorkflowInputSchema = z.object({
+  imageBase64: z.string().min(32),
+  mimeType: z.string().min(3),
+  maxPins: z.number().int().min(1).max(12).optional(),
+  budgetLimitUsd: z.number().positive().optional(),
+  verifyLive: z.boolean().optional(),
+});
+
+const VisionStepOutputSchema = z.object({
+  imageBase64: z.string(),
+  mimeType: z.string(),
+  roomStyleSummary: z.string(),
+  isEmptyRoom: z.boolean(),
+  items: z.array(VisionPinItemSchema),
+  maxPins: z.number().optional(),
+  budgetLimitUsd: z.number().optional(),
+  verifyLive: z.boolean().optional(),
+});
+
+const PinSourcingSchema = z.object({
+  item: VisionPinItemSchema,
+  matches: z.array(SourcedProductSchema),
+  dupes: z.array(DupeProductSchema),
+  recommended: SourcedProductSchema.optional(),
+});
+
+const SourceStepOutputSchema = z.object({
+  imageBase64: z.string(),
+  mimeType: z.string(),
+  roomStyleSummary: z.string(),
+  isEmptyRoom: z.boolean(),
+  maxPins: z.number().optional(),
+  budgetLimitUsd: z.number().optional(),
+  verifyLive: z.boolean().optional(),
+  pins: z.array(PinSourcingSchema),
+  totalUsd: z.number(),
+});
+
+const VerifiedProductSchema = z.object({
+  productUrl: z.string(),
+  livePriceUsd: z.number().optional(),
+  inStock: z.boolean().optional(),
+  screenshotBase64: z.string(),
+  screenshotMimeType: z.string(),
+  checkedAt: z.number(),
+});
+
+const WorkflowOutputSchema = z.object({
+  roomStyleSummary: z.string(),
+  isEmptyRoom: z.boolean(),
+  pins: z.array(PinSourcingSchema),
+  totalUsd: z.number(),
+  budgetLimitUsd: z.number().optional(),
+  withinBudget: z.boolean().optional(),
+  verified: z.array(VerifiedProductSchema).optional(),
+});
+
+export type SourcingWorkflowInput = z.input<typeof WorkflowInputSchema>;
+export type SourcingWorkflowOutput = z.infer<typeof WorkflowOutputSchema>;
+export type PinSourcing = z.infer<typeof PinSourcingSchema>;
+export type VerifiedProduct = z.infer<typeof VerifiedProductSchema>;
+
+/** Rank dupes by highest savings first, then by lowest price. */
+export function rankDupesBySavings(dupes: DupeProduct[]): DupeProduct[] {
+  return [...dupes].sort(
+    (a, b) => b.savingsPercent - a.savingsPercent || a.priceUsd - b.priceUsd
+  );
+}
+
+function pickPrimaryMatch(matches: SourcedProduct[]): SourcedProduct | undefined {
+  if (matches.length === 0) return undefined;
+  return (
+    matches.find((product) => product.tier === "balanced") ??
+    matches.find((product) => product.tier === "designer") ??
+    matches[0]
+  );
+}
+
+function cheapestCandidate(
+  matches: SourcedProduct[],
+  dupes: DupeProduct[]
+): SourcedProduct | undefined {
+  const candidates: SourcedProduct[] = [...matches, ...dupes];
+  if (candidates.length === 0) return undefined;
+  return candidates.reduce((lowest, product) =>
+    product.priceUsd < lowest.priceUsd ? product : lowest
+  );
+}
+
+function chooseRecommendedForPin(pin: {
+  matches: SourcedProduct[];
+  dupes: DupeProduct[];
+}): SourcedProduct | undefined {
+  const primary = pickPrimaryMatch(pin.matches);
+  if (primary && pin.matches.length > 0) {
+    const bestDupe = rankDupesBySavings(pin.dupes)[0];
+    if (bestDupe && bestDupe.savingsPercent >= 45) return bestDupe;
+    return primary;
+  }
+  return rankDupesBySavings(pin.dupes)[0] ?? cheapestCandidate(pin.matches, pin.dupes);
+}
+
+export interface BudgetSelection {
+  item: VisionPinItem;
+  recommended: SourcedProduct;
+  wasDowngraded: boolean;
+}
+
+export interface BudgetOptimizationResult {
+  selections: Array<SourcedProduct | undefined>;
+  selectionsWithMeta: BudgetSelection[];
+  totalUsd: number;
+  withinBudget?: boolean;
+}
+
+/**
+ * Greedy budget optimization: start from each pin's preferred product, then
+ * downgrade the pins with the largest savings to the cheapest option until the
+ * total fits inside the room budget.
+ */
+export function optimizeBudgetSelection(
+  pins: Array<{
+    item: VisionPinItem;
+    matches: SourcedProduct[];
+    dupes: DupeProduct[];
+    recommended?: SourcedProduct;
+  }>,
+  budgetLimitUsd?: number
+): BudgetOptimizationResult {
+  const plans = pins.map((pin) => {
+    const preferred = pin.recommended ?? chooseRecommendedForPin(pin);
+    const cheapest = cheapestCandidate(pin.matches, pin.dupes);
+    return { pin, preferred, cheapest, useCheapest: false };
+  });
+
+  let totalUsd = plans.reduce(
+    (sum, plan) => sum + (plan.preferred?.priceUsd ?? 0),
+    0
+  );
+
+  let withinBudget: boolean | undefined;
+  if (typeof budgetLimitUsd === "number" && Number.isFinite(budgetLimitUsd)) {
+    withinBudget = totalUsd <= budgetLimitUsd;
+    const downgradeOrder = plans
+      .map((plan, index) => ({
+        index,
+        savings:
+          plan.preferred && plan.cheapest
+            ? plan.preferred.priceUsd - plan.cheapest.priceUsd
+            : 0,
+      }))
+      .filter((entry) => entry.savings > 0)
+      .sort((a, b) => b.savings - a.savings);
+
+    for (const entry of downgradeOrder) {
+      if (totalUsd <= budgetLimitUsd) break;
+      const plan = plans[entry.index];
+      if (!plan.cheapest || !plan.preferred || plan.useCheapest) continue;
+      const saving = plan.preferred.priceUsd - plan.cheapest.priceUsd;
+      plan.useCheapest = true;
+      totalUsd -= saving;
+      withinBudget = totalUsd <= budgetLimitUsd;
+    }
+    withinBudget = totalUsd <= budgetLimitUsd;
+  }
+
+  const selections = plans.map((plan) => {
+    const chosen = plan.useCheapest ? plan.cheapest : plan.preferred ?? plan.cheapest;
+    return chosen;
+  });
+  const selectionsWithMeta: BudgetSelection[] = [];
+  plans.forEach((plan, index) => {
+    const chosen = selections[index];
+    if (!chosen) return;
+    const selection: BudgetSelection = {
+      item: plan.pin.item,
+      recommended: chosen,
+      wasDowngraded: Boolean(
+        plan.useCheapest &&
+          plan.preferred &&
+          chosen.productUrl !== plan.preferred.productUrl
+      ),
+    };
+    selectionsWithMeta.push(selection);
+  });
+
+  const roundTotal = Math.round(totalUsd * 100) / 100;
+  const result: BudgetOptimizationResult = {
+    selections,
+    selectionsWithMeta,
+    totalUsd: roundTotal,
+  };
+  if (withinBudget !== undefined) result.withinBudget = withinBudget;
+  return result;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runWorker = async (): Promise<void> => {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      results[current] = await worker(items[current], current);
+    }
+  };
+  const workers = Array.from(
+    { length: Math.max(1, Math.min(limit, items.length)) },
+    () => runWorker()
+  );
+  await Promise.all(workers);
+  return results;
+}
+
+const visionScanStep = createStep({
+  id: "vision-scan",
+  description: "Detect furniture pins in the room photo with Mistral Vision",
+  inputSchema: WorkflowInputSchema,
+  outputSchema: VisionStepOutputSchema,
+  execute: async ({ inputData }) => {
+    const scan = await scanRoomImage(inputData.imageBase64, inputData.mimeType);
+    const maxPins = inputData.maxPins ?? 4;
+    const items = scan.items.slice(0, maxPins);
+    const output: z.infer<typeof VisionStepOutputSchema> = {
+      imageBase64: inputData.imageBase64,
+      mimeType: inputData.mimeType,
+      roomStyleSummary: scan.roomStyleSummary,
+      isEmptyRoom: scan.isEmptyRoom || items.length === 0,
+      items,
+    };
+    if (inputData.maxPins !== undefined) output.maxPins = inputData.maxPins;
+    if (inputData.budgetLimitUsd !== undefined) {
+      output.budgetLimitUsd = inputData.budgetLimitUsd;
+    }
+    if (inputData.verifyLive !== undefined) output.verifyLive = inputData.verifyLive;
+    return output;
+  },
+});
+
+const sourceAndRankStep = createStep({
+  id: "source-and-rank",
+  description:
+    "Source live store matches with Firecrawl and rank cheaper dupes per pin",
+  inputSchema: VisionStepOutputSchema,
+  outputSchema: SourceStepOutputSchema,
+  execute: async ({ inputData }) => {
+    const pins: PinSourcing[] = await mapWithConcurrency(
+      inputData.items,
+      3,
+      async (item) => {
+        let matches: SourcedProduct[] = [];
+        try {
+          matches = await sourceProductsForPin(item.searchQuery, {
+            limit: 4,
+            scrapeTop: 2,
+            maxResults: 6,
+          });
+        } catch {
+          matches = [];
+        }
+
+        let dupes: DupeProduct[] = [];
+        const primary = pickPrimaryMatch(matches);
+        if (primary) {
+          try {
+            const rawDupes = await findCheaperDupes(
+              item.label,
+              primary.priceUsd,
+              item.styleNotes,
+              { limit: 4, maxResults: 4 }
+            );
+            dupes = rankDupesBySavings(rawDupes);
+          } catch {
+            dupes = [];
+          }
+        }
+
+        const pinSourcing: PinSourcing = { item, matches, dupes };
+        const recommended = chooseRecommendedForPin({ matches, dupes });
+        if (recommended) pinSourcing.recommended = recommended;
+        return pinSourcing;
+      }
+    );
+
+    const totalUsd =
+      Math.round(
+        optimizeBudgetSelection(pins, inputData.budgetLimitUsd).totalUsd * 100
+      ) / 100;
+
+    const output: z.infer<typeof SourceStepOutputSchema> = {
+      imageBase64: inputData.imageBase64,
+      mimeType: inputData.mimeType,
+      roomStyleSummary: inputData.roomStyleSummary,
+      isEmptyRoom: inputData.isEmptyRoom,
+      pins,
+      totalUsd,
+    };
+    if (inputData.maxPins !== undefined) output.maxPins = inputData.maxPins;
+    if (inputData.budgetLimitUsd !== undefined) {
+      output.budgetLimitUsd = inputData.budgetLimitUsd;
+    }
+    if (inputData.verifyLive !== undefined) output.verifyLive = inputData.verifyLive;
+    return output;
+  },
+});
+
+const budgetAndVerifyStep = createStep({
+  id: "budget-and-verify",
+  description:
+    "Optimize picks against the room budget and optionally verify live with Anchor Browser",
+  inputSchema: SourceStepOutputSchema,
+  outputSchema: WorkflowOutputSchema,
+  execute: async ({ inputData }) => {
+    const optimization = optimizeBudgetSelection(
+      inputData.pins,
+      inputData.budgetLimitUsd
+    );
+
+    const pins: PinSourcing[] = inputData.pins.map((pin, index) => {
+      const chosen = optimization.selections[index];
+      const next: PinSourcing = {
+        item: pin.item,
+        matches: pin.matches,
+        dupes: pin.dupes,
+      };
+      const recommended = chosen ?? pin.recommended;
+      if (recommended) next.recommended = recommended;
+      return next;
+    });
+
+    const verified: VerifiedProduct[] = [];
+    if (inputData.verifyLive) {
+      const topSelection = optimization.selectionsWithMeta[0];
+      if (topSelection) {
+        try {
+          const live = await verifyProductListing(
+            topSelection.recommended.productUrl
+          );
+          const entry: VerifiedProduct = {
+            productUrl: topSelection.recommended.productUrl,
+            screenshotBase64: live.screenshotBase64,
+            screenshotMimeType: live.screenshotMimeType,
+            checkedAt: live.checkedAt,
+          };
+          if (live.livePriceUsd !== undefined) entry.livePriceUsd = live.livePriceUsd;
+          if (live.inStock !== undefined) entry.inStock = live.inStock;
+          verified.push(entry);
+        } catch {
+          // Live verification is best-effort; keep the sourcing result.
+        }
+      }
+    }
+
+    const output: z.infer<typeof WorkflowOutputSchema> = {
+      roomStyleSummary: inputData.roomStyleSummary,
+      isEmptyRoom: inputData.isEmptyRoom,
+      pins,
+      totalUsd: optimization.totalUsd,
+    };
+    if (inputData.budgetLimitUsd !== undefined) {
+      output.budgetLimitUsd = inputData.budgetLimitUsd;
+    }
+    if (optimization.withinBudget !== undefined) {
+      output.withinBudget = optimization.withinBudget;
+    }
+    if (verified.length > 0) output.verified = verified;
+    return output;
+  },
+});
+
+export const barongSourcingWorkflow = createWorkflow({
+  id: "barong-room-sourcing",
+  inputSchema: WorkflowInputSchema,
+  outputSchema: WorkflowOutputSchema,
+})
+  .then(visionScanStep)
+  .then(sourceAndRankStep)
+  .then(budgetAndVerifyStep)
+  .commit();
+
+/**
+ * Run the full Mastra workflow end-to-end.
+ */
+export async function runBarongSourcingWorkflow(
+  input: SourcingWorkflowInput
+): Promise<SourcingWorkflowOutput> {
+  const parsed = WorkflowInputSchema.parse(input);
+  const run = await barongSourcingWorkflow.createRun();
+  const result = await run.start({ inputData: parsed });
+  if (result.status !== "success") {
+    const detail =
+      "error" in result && result.error
+        ? result.error instanceof Error
+          ? result.error.message
+          : String(result.error)
+        : `status=${result.status}`;
+    throw new Error(`Mastra sourcing workflow failed: ${detail}`);
+  }
+  return result.result;
+}

@@ -1,0 +1,527 @@
+import { mutation } from "./_generated/server";
+import type { Id } from "./_generated/dataModel";
+
+type Tier = "budget" | "balanced" | "designer";
+
+interface SeedProduct {
+  kind: "match" | "dupe";
+  tier: Tier;
+  title: string;
+  storeName: string;
+  productUrl: string;
+  imageUrl?: string;
+  priceUsd: number;
+  originalPriceText?: string;
+  inStock?: boolean;
+  rentFriendly?: boolean;
+  dimensions?: string;
+  savingsPercent?: number;
+}
+
+interface SeedPin {
+  pinNumber: number;
+  label: string;
+  category: string;
+  styleNotes: string;
+  xPercent: number;
+  yPercent: number;
+  searchQuery: string;
+  products: SeedProduct[];
+}
+
+interface SeedRoom {
+  slug: string;
+  title: string;
+  mode: "sourcing" | "staging";
+  imageUrl: string;
+  roomStyleSummary: string;
+  currency: string;
+  budgetLimitUsd: number;
+  pins: SeedPin[];
+}
+
+const UNSPLASH = (id: string, width = 900) =>
+  `https://images.unsplash.com/photo-${id}?auto=format&fit=crop&w=${width}&q=80`;
+
+const IMG = {
+  pendant: UNSPLASH("1513506003901-1e6a229e2d15"),
+  lampWarm: UNSPLASH("1549497538-303791108f95"),
+  sofaRattan: UNSPLASH("1555041469-a586c61ea9bc"),
+  sofaLinen: UNSPLASH("1540574163026-643ea20ade25"),
+  tableTeak: UNSPLASH("1532372320572-cda25653a26d"),
+  interiorWarm: UNSPLASH("1616486338812-3dadae4b4ace"),
+  interiorSofa: UNSPLASH("1618221195710-dd6b41faaea6"),
+  interiorTable: UNSPLASH("1600210492486-724fe5c67fb0"),
+  interiorDecor: UNSPLASH("1595428774223-ef52624120d2"),
+  bedLinen: UNSPLASH("1505693416388-ac5ce068fe85"),
+};
+
+function savings(matchPrice: number, dupePrice: number): number {
+  return Math.max(0, Math.round((1 - dupePrice / matchPrice) * 100));
+}
+
+const BALE_BALI_MATCH_PRICES = {
+  lamp: 329,
+  daybed: 1499,
+  table: 649,
+};
+
+const JOGLO_MATCH_PRICES = {
+  pendant: 289,
+  sofa: 1799,
+  table: 899,
+};
+
+const DEMO_ROOMS: SeedRoom[] = [
+  {
+    slug: "bale-bali-living-pavilion",
+    title: "Bale Bali Living Pavilion",
+    mode: "sourcing",
+    imageUrl: "/images/hero-bale-bali.jpg",
+    roomStyleSummary:
+      "Open-air Balinese living pavilion with woven rattan, carved teak, linen upholstery and warm tropical daylight.",
+    currency: "USD",
+    budgetLimitUsd: 2500,
+    pins: [
+      {
+        pinNumber: 1,
+        label: "Woven Rattan Pendant Lamp",
+        category: "lighting",
+        styleNotes: "Layered handwoven rattan dome, warm ambient glow",
+        xPercent: 37,
+        yPercent: 17,
+        searchQuery: "woven rattan pendant lamp dome",
+        products: [
+          {
+            kind: "match",
+            tier: "designer",
+            title: "Handwoven Rattan Dome Pendant Lamp, Large",
+            storeName: "Wayfair",
+            productUrl:
+              "https://www.wayfair.com/lighting/pdp/handwoven-rattan-dome-pendant-lamp-w005123456.html",
+            imageUrl: IMG.pendant,
+            priceUsd: BALE_BALI_MATCH_PRICES.lamp,
+            inStock: true,
+            dimensions: '22"W x 22"D x 19"H',
+          },
+          {
+            kind: "dupe",
+            tier: "balanced",
+            title: "SINNERLIG Pendant Lamp, Bamboo Handmade",
+            storeName: "IKEA",
+            productUrl:
+              "https://www.ikea.com/us/en/p/sinnerlig-pendant-lamp-bamboo-handmade-70355986/",
+            imageUrl: IMG.lampWarm,
+            priceUsd: 79.99,
+            originalPriceText: "$99.99",
+            inStock: true,
+            rentFriendly: true,
+            dimensions: '24"W x 11"H',
+            savingsPercent: savings(BALE_BALI_MATCH_PRICES.lamp, 79.99),
+          },
+          {
+            kind: "dupe",
+            tier: "budget",
+            title: "Woven Rattan Dome Ceiling Light",
+            storeName: "Target",
+            productUrl:
+              "https://www.target.com/p/woven-rattan-dome-ceiling-light-threshold/-/A-89123456",
+            imageUrl: IMG.lampWarm,
+            priceUsd: 59.99,
+            inStock: true,
+            rentFriendly: true,
+            dimensions: '18"W x 14"H',
+            savingsPercent: savings(BALE_BALI_MATCH_PRICES.lamp, 59.99),
+          },
+        ],
+      },
+      {
+        pinNumber: 2,
+        label: "Carved Teak Daybed",
+        category: "sofa",
+        styleNotes: "Low-profile carved teak frame with ivory linen cushions",
+        xPercent: 61,
+        yPercent: 56,
+        searchQuery: "carved teak daybed sofa linen cushion",
+        products: [
+          {
+            kind: "match",
+            tier: "designer",
+            title: "Carved Teak Daybed with Linen Cushions",
+            storeName: "Wayfair",
+            productUrl:
+              "https://www.wayfair.com/furniture/pdp/carved-teak-daybed-with-linen-cushions-w004567890.html",
+            imageUrl: IMG.sofaRattan,
+            priceUsd: BALE_BALI_MATCH_PRICES.daybed,
+            inStock: true,
+            dimensions: '78"L x 36"W x 30"H',
+          },
+          {
+            kind: "dupe",
+            tier: "balanced",
+            title: "Teak-Frame Daybed with Linen Cushion",
+            storeName: "Amazon",
+            productUrl:
+              "https://www.amazon.com/dp/B0C7TEKDAYBED",
+            imageUrl: IMG.sofaLinen,
+            priceUsd: 699,
+            inStock: true,
+            dimensions: '75"L x 34"W x 29"H',
+            savingsPercent: savings(BALE_BALI_MATCH_PRICES.daybed, 699),
+          },
+          {
+            kind: "dupe",
+            tier: "budget",
+            title: "Wood Slat Daybed with Rattan Back",
+            storeName: "Target",
+            productUrl:
+              "https://www.target.com/p/wood-slat-daybed-with-rattan-back-threshold/-/A-89345678",
+            imageUrl: IMG.sofaLinen,
+            priceUsd: 379.99,
+            inStock: true,
+            rentFriendly: true,
+            savingsPercent: savings(BALE_BALI_MATCH_PRICES.daybed, 379.99),
+          },
+        ],
+      },
+      {
+        pinNumber: 3,
+        label: "Solid Teak Coffee Table",
+        category: "table",
+        styleNotes: "Chunky solid teak slab top with softened edges",
+        xPercent: 44,
+        yPercent: 79,
+        searchQuery: "solid teak slab coffee table",
+        products: [
+          {
+            kind: "match",
+            tier: "balanced",
+            title: "Solid Teak Slab Coffee Table",
+            storeName: "Wayfair",
+            productUrl:
+              "https://www.wayfair.com/furniture/pdp/solid-teak-slab-coffee-table-w006123456.html",
+            imageUrl: IMG.tableTeak,
+            priceUsd: BALE_BALI_MATCH_PRICES.table,
+            inStock: true,
+            dimensions: '48"L x 28"W x 16"H',
+          },
+          {
+            kind: "dupe",
+            tier: "budget",
+            title: "Solid Wood Teak Finish Coffee Table",
+            storeName: "IKEA",
+            productUrl:
+              "https://www.ikea.com/us/en/p/teak-finish-coffee-table-80512345/",
+            imageUrl: IMG.interiorTable,
+            priceUsd: 199,
+            inStock: true,
+            rentFriendly: true,
+            savingsPercent: savings(BALE_BALI_MATCH_PRICES.table, 199),
+          },
+          {
+            kind: "dupe",
+            tier: "budget",
+            title: "Teak Slab Coffee Table with Shelf",
+            storeName: "Target",
+            productUrl:
+              "https://www.target.com/p/teak-slab-coffee-table-with-shelf/-/A-89543210",
+            imageUrl: IMG.interiorDecor,
+            priceUsd: 129.99,
+            inStock: true,
+            rentFriendly: true,
+            savingsPercent: savings(BALE_BALI_MATCH_PRICES.table, 129.99),
+          },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "joglo-jawa-pendopo",
+    title: "Joglo Jawa Pendopo",
+    mode: "sourcing",
+    imageUrl: "/images/demo-joglo.jpg",
+    roomStyleSummary:
+      "Traditional Javanese joglo pavilion with carved teak pillars, hammered brass lighting, batik-pattern linen and deep shadow.",
+    currency: "USD",
+    budgetLimitUsd: 3200,
+    pins: [
+      {
+        pinNumber: 1,
+        label: "Hammered Brass Pendant",
+        category: "lighting",
+        styleNotes: "Hand-hammered brass shade, amber glow under joglo beam",
+        xPercent: 50,
+        yPercent: 14,
+        searchQuery: "hammered brass pendant light",
+        products: [
+          {
+            kind: "match",
+            tier: "designer",
+            title: "Hammered Brass Dome Pendant Light",
+            storeName: "West Elm",
+            productUrl:
+              "https://www.westelm.com/products/hammered-brass-dome-pendant-h1234/",
+            imageUrl: IMG.pendant,
+            priceUsd: JOGLO_MATCH_PRICES.pendant,
+            inStock: true,
+            dimensions: '18"W x 16"H',
+          },
+          {
+            kind: "dupe",
+            tier: "balanced",
+            title: "Brass Finish Ceiling Pendant Lamp",
+            storeName: "IKEA",
+            productUrl:
+              "https://www.ikea.com/us/en/p/brass-pendant-lamp-90567812/",
+            imageUrl: IMG.lampWarm,
+            priceUsd: 69.99,
+            inStock: true,
+            rentFriendly: true,
+            savingsPercent: savings(JOGLO_MATCH_PRICES.pendant, 69.99),
+          },
+          {
+            kind: "dupe",
+            tier: "budget",
+            title: "Antique Brass Drum Pendant",
+            storeName: "Target",
+            productUrl:
+              "https://www.target.com/p/antique-brass-drum-pendant-threshold/-/A-89654321",
+            imageUrl: IMG.lampWarm,
+            priceUsd: 44.99,
+            inStock: true,
+            rentFriendly: true,
+            savingsPercent: savings(JOGLO_MATCH_PRICES.pendant, 44.99),
+          },
+        ],
+      },
+      {
+        pinNumber: 2,
+        label: "Linen Batik Sofa",
+        category: "sofa",
+        styleNotes: "Low linen sofa with indigo batik cushions and teak legs",
+        xPercent: 35,
+        yPercent: 62,
+        searchQuery: "linen sofa batik cushions teak legs",
+        products: [
+          {
+            kind: "match",
+            tier: "designer",
+            title: "Batik Linen 3-Seater Sofa with Teak Legs",
+            storeName: "Wayfair",
+            productUrl:
+              "https://www.wayfair.com/furniture/pdp/batik-linen-3-seater-sofa-w007123456.html",
+            imageUrl: IMG.sofaLinen,
+            priceUsd: JOGLO_MATCH_PRICES.sofa,
+            inStock: true,
+            dimensions: '86"L x 36"W x 31"H',
+          },
+          {
+            kind: "dupe",
+            tier: "balanced",
+            title: "Linen Blend Sofa with Wood Legs",
+            storeName: "IKEA",
+            productUrl:
+              "https://www.ikea.com/us/en/p/linen-blend-sofa-wood-legs-60456789/",
+            imageUrl: IMG.interiorSofa,
+            priceUsd: 799,
+            inStock: true,
+            dimensions: '82"L x 35"W x 30"H',
+            savingsPercent: savings(JOGLO_MATCH_PRICES.sofa, 799),
+          },
+          {
+            kind: "dupe",
+            tier: "budget",
+            title: "Slipcover Linen Sofa",
+            storeName: "Target",
+            productUrl:
+              "https://www.target.com/p/slipcover-linen-sofa-threshold/-/A-89765432",
+            imageUrl: IMG.sofaRattan,
+            priceUsd: 499.99,
+            inStock: true,
+            rentFriendly: true,
+            savingsPercent: savings(JOGLO_MATCH_PRICES.sofa, 499.99),
+          },
+        ],
+      },
+      {
+        pinNumber: 3,
+        label: "Antique Carved Teak Table",
+        category: "table",
+        styleNotes: "Antique carved teak console with brass drawer pulls",
+        xPercent: 67,
+        yPercent: 76,
+        searchQuery: "antique carved teak console table",
+        products: [
+          {
+            kind: "match",
+            tier: "designer",
+            title: "Antique Carved Teak Console Table",
+            storeName: "Wayfair",
+            productUrl:
+              "https://www.wayfair.com/furniture/pdp/antique-carved-teak-console-table-w008123456.html",
+            imageUrl: IMG.tableTeak,
+            priceUsd: JOGLO_MATCH_PRICES.table,
+            inStock: true,
+            dimensions: '60"L x 18"W x 32"H',
+          },
+          {
+            kind: "dupe",
+            tier: "balanced",
+            title: "Carved Wood Console Table, Teak Finish",
+            storeName: "Amazon",
+            productUrl: "https://www.amazon.com/dp/B0C9TEKCONSOLE",
+            imageUrl: IMG.interiorTable,
+            priceUsd: 329,
+            inStock: true,
+            savingsPercent: savings(JOGLO_MATCH_PRICES.table, 329),
+          },
+          {
+            kind: "dupe",
+            tier: "budget",
+            title: "Teak Finish Accent Console Table",
+            storeName: "Target",
+            productUrl:
+              "https://www.target.com/p/teak-finish-accent-console-table/-/A-89876543",
+            imageUrl: IMG.interiorDecor,
+            priceUsd: 179.99,
+            inStock: true,
+            rentFriendly: true,
+            savingsPercent: savings(JOGLO_MATCH_PRICES.table, 179.99),
+          },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "empty-studio-room",
+    title: "Empty Studio Room",
+    mode: "staging",
+    imageUrl:
+      "https://images.unsplash.com/photo-1560448204-e02f11c3d0e2?auto=format&fit=crop&w=1600&q=80",
+    roomStyleSummary:
+      "Bright empty studio with white walls and warm wood floors, ready for virtual staging.",
+    currency: "USD",
+    budgetLimitUsd: 2000,
+    pins: [],
+  },
+];
+
+/**
+ * Idempotent seed for the 3 demo rooms. Existing slugs are skipped so it is
+ * safe to call repeatedly.
+ */
+export const seedDemoRooms = mutation({
+  args: {},
+  handler: async (
+    ctx
+  ): Promise<{ created: string[]; skipped: string[] }> => {
+    const created: string[] = [];
+    const skipped: string[] = [];
+    const now = Date.now();
+
+    for (const spec of DEMO_ROOMS) {
+      const existing = await ctx.db
+        .query("rooms")
+        .withIndex("by_slug", (q) => q.eq("slug", spec.slug))
+        .first();
+      if (existing) {
+        skipped.push(spec.slug);
+        continue;
+      }
+
+      const roomId: Id<"rooms"> = await ctx.db.insert("rooms", {
+        slug: spec.slug,
+        title: spec.title,
+        mode: spec.mode,
+        isDemo: true,
+        isPublic: true,
+        collaboratorIds: [],
+        imageUrl: spec.imageUrl,
+        roomStyleSummary: spec.roomStyleSummary,
+        scanStatus: "ready",
+        currency: spec.currency,
+        budgetLimitUsd: spec.budgetLimitUsd,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      for (const pinSpec of spec.pins) {
+        const productIds: Array<{
+          kind: "match" | "dupe";
+          id: Id<"products">;
+        }> = [];
+
+        // Insert the pin first without a selected product, then products, then
+        // patch the selection.
+        const pinId: Id<"pins"> = await ctx.db.insert("pins", {
+          roomId,
+          pinNumber: pinSpec.pinNumber,
+          label: pinSpec.label,
+          category: pinSpec.category,
+          styleNotes: pinSpec.styleNotes,
+          xPercent: pinSpec.xPercent,
+          yPercent: pinSpec.yPercent,
+          searchQuery: pinSpec.searchQuery,
+          sourcingStatus: "pending",
+          createdAt: now,
+        });
+
+        for (const productSpec of pinSpec.products) {
+          const doc: {
+            pinId: Id<"pins">;
+            roomId: Id<"rooms">;
+            kind: "match" | "dupe";
+            tier: Tier;
+            title: string;
+            storeName: string;
+            productUrl: string;
+            imageUrl?: string;
+            priceUsd: number;
+            originalPriceText?: string;
+            inStock?: boolean;
+            rentFriendly?: boolean;
+            dimensions?: string;
+            savingsPercent?: number;
+            sourceProvider: "demo_seed";
+            createdAt: number;
+          } = {
+            pinId,
+            roomId,
+            kind: productSpec.kind,
+            tier: productSpec.tier,
+            title: productSpec.title,
+            storeName: productSpec.storeName,
+            productUrl: productSpec.productUrl,
+            priceUsd: productSpec.priceUsd,
+            sourceProvider: "demo_seed",
+            createdAt: now,
+          };
+          if (productSpec.imageUrl) doc.imageUrl = productSpec.imageUrl;
+          if (productSpec.originalPriceText) {
+            doc.originalPriceText = productSpec.originalPriceText;
+          }
+          if (productSpec.inStock !== undefined) doc.inStock = productSpec.inStock;
+          if (productSpec.rentFriendly !== undefined) {
+            doc.rentFriendly = productSpec.rentFriendly;
+          }
+          if (productSpec.dimensions) doc.dimensions = productSpec.dimensions;
+          if (productSpec.savingsPercent !== undefined) {
+            doc.savingsPercent = productSpec.savingsPercent;
+          }
+          const productId = await ctx.db.insert("products", doc);
+          productIds.push({ kind: productSpec.kind, id: productId });
+        }
+
+        const match = productIds.find((entry) => entry.kind === "match");
+        await ctx.db.patch("pins", pinId, {
+          sourcingStatus: "ready",
+          ...(match ? { selectedProductId: match.id } : {}),
+        });
+      }
+
+      created.push(spec.slug);
+    }
+
+    return { created, skipped };
+  },
+});

@@ -74,24 +74,24 @@ export function BaleBaliHero() {
         number="01"
         label="Woven Rattan Pendant Lamp"
         href={`${studioHref}?pin=1`}
-        className="left-[63%] top-[24%]"
+        className="left-[53%] top-[28%]"
       />
       <HeroPin
         number="02"
         label="Carved Teak Daybed"
         href={`${studioHref}?pin=2`}
-        className="left-[28%] top-[58%]"
+        className="left-[33%] top-[63%]"
       />
       <HeroPin
         number="03"
         label="Solid Teak Coffee Table"
         href={`${studioHref}?pin=3`}
-        className="left-[55%] top-[78%]"
+        className="left-[52%] top-[68%]"
       />
 
       {/* Bottom-left two-tone headline */}
       <div className="absolute bottom-14 left-5 z-10 max-w-2xl md:bottom-16 md:left-12">
-        <p className="mb-3 text-xs font-medium uppercase tracking-[0.3em] text-[#c9a25e]">
+        <p className="mb-3 text-xs font-medium uppercase tracking-[0.3em] text-[#e4c283] drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)]">
           Bale Bali Living Pavilion
         </p>
         <h1 className="text-4xl font-semibold leading-[1.05] tracking-tight sm:text-6xl md:text-7xl">

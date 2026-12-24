@@ -160,10 +160,12 @@ export function StudioWorkspace({
 
   const handleCurrencyChange = (next: CurrencyCode) => {
     setCurrency(next);
-    if (!isLive) return;
+    if (!isLive || room.isDemo || !room.ownerId) return;
     mutations
       .updateRoomSettings({ roomId: room._id, currency: next })
-      .catch((err: unknown) => captureBarongError(err, { action: "update-currency" }));
+      .catch(() => {
+        // Guest viewers keep local currency preference without noisy errors.
+      });
   };
 
   const handleScanRoom = () => {

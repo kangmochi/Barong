@@ -2,32 +2,29 @@
 
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { LogOut, User } from "lucide-react";
-import Link from "next/link";
 import { cn } from "@/components/ui/cn";
-import { Skeleton } from "@/components/ui/Skeleton";
 
 /**
  * Soft-auth controls for the navbar: guests see a "Sign in" link (WorkOS
  * AuthKit, 1 click); signed-in users see their identity + sign-out.
+ * Uses a native anchor for `/sign-in` so Next.js never prefetches the 307
+ * redirect to WorkOS via CORS.
  */
 export function AuthControls({ className }: { className?: string }) {
   const { user, loading, signOut } = useAuth();
 
-  if (loading) {
-    return <Skeleton className={cn("h-9 w-20 rounded-full", className)} />;
-  }
-
-  if (!user) {
+  if (loading || !user) {
     return (
-      <Link
+      <a
         href="/sign-in"
         className={cn(
           "rounded-full px-4 py-2 text-sm font-medium text-white/85 transition hover:bg-white/10 hover:text-white",
+          loading && "opacity-75",
           className
         )}
       >
         Sign in
-      </Link>
+      </a>
     );
   }
 

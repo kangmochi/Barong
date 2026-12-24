@@ -1,7 +1,7 @@
 Project: Barong
 Event: Build Break
 What it does: Drop any room photo (furnished or empty) to pin every furniture piece with Mistral Vision, source real store listings & cheaper dupes with Firecrawl v2 + Mastra, verify live stock & prices with Anchor Browser, and collaborate in real time with Convex, WorkOS, and Sentry.
-Live app: pending Vercel deployment (Phase 4)
+Live app: https://barong-nu.vercel.app
 Repo: https://github.com/kangmochi/Barong
 Frontend: Vercel
 Convex deployment: dev:quaint-flamingo-349 (prod pending Phase 4)

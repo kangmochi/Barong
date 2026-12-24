@@ -73,6 +73,19 @@ body {
   animation: sunbeam-drift 11s ease-in-out infinite;
 }
 
+@keyframes barong-marquee {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.animate-barong-marquee {
+  animation: barong-marquee 26s linear infinite;
+}
+
 @keyframes fade-in {
   from {
     opacity: 0;

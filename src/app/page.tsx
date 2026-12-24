@@ -5,6 +5,7 @@ import { BaleBaliHero } from "@/components/hero/BaleBaliHero";
 import { BarongMark } from "@/components/hero/BarongMark";
 import { DemoRoomGrid } from "@/components/rooms/DemoRoomGrid";
 import { BatikBackdrop, BatikDivider } from "@/components/ui/BatikPattern";
+import { SponsorMarquee } from "@/components/ui/SponsorMarquee";
 
 export const metadata: Metadata = {
   title: "Barong | Pin every piece, stage your dream room",
@@ -137,23 +138,11 @@ export default function HomePage() {
               Pin every piece, stage your dream room.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-white/50">
-            {[
-              "Convex",
-              "Firecrawl",
-              "Anchor Browser",
-              "WorkOS",
-              "Sentry",
-              "Mastra",
-              "Mistral 5 Flash",
-            ].map((partner) => (
-              <span
-                key={partner}
-                className="rounded-full border border-[#c9a25e]/20 bg-[#18120d]/70 px-3 py-1 text-[11px] text-white/65"
-              >
-                {partner}
-              </span>
-            ))}
+          <div className="w-full max-w-2xl">
+            <p className="mb-2.5 text-[10px] font-medium uppercase tracking-[0.28em] text-[#c9a25e]/70 md:text-right">
+              Built with
+            </p>
+            <SponsorMarquee />
           </div>
         </div>
       </footer>

@@ -204,6 +204,7 @@ async function callMistralVisionJson(
   }
 
   const model = resolveVisionModel();
+  const isReasoningModel = /^(mistral-5|magistral)/i.test(model);
   let response: Response;
   try {
     response = await fetch(MISTRAL_CHAT_URL, {
@@ -214,7 +215,7 @@ async function callMistralVisionJson(
       },
       body: JSON.stringify({
         model,
-        temperature: 0.1,
+        ...(isReasoningModel ? {} : { temperature: 0.1 }),
         max_tokens: options?.maxTokens ?? 1800,
         response_format: { type: "json_object" },
         messages: [

@@ -116,11 +116,35 @@ function stripJsonFences(text: string): string {
   return cleaned;
 }
 
+function extractTextContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const textParts: string[] = [];
+    for (const part of content) {
+      if (typeof part === "string") {
+        textParts.push(part);
+      } else if (
+        part &&
+        typeof part === "object" &&
+        "type" in part &&
+        (part as { type?: unknown }).type === "text" &&
+        "text" in part &&
+        typeof (part as { text?: unknown }).text === "string"
+      ) {
+        textParts.push((part as { text: string }).text);
+      }
+    }
+    return textParts.join("\n").trim();
+  }
+  return "";
+}
+
 function parseJsonContent(content: unknown): unknown {
-  if (typeof content !== "string" || content.trim().length === 0) {
+  const raw = extractTextContent(content);
+  if (raw.trim().length === 0) {
     throw new MistralVisionError("Mistral Vision returned an empty response.");
   }
-  const cleaned = stripJsonFences(content);
+  const cleaned = stripJsonFences(raw);
   try {
     return JSON.parse(cleaned);
   } catch {

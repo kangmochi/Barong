@@ -45,9 +45,23 @@ async function checkMistralVision() {
     if (!res.ok) {
       return { name: "Mistral Vision", status: "FAIL", detail: `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}` };
     }
-    const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-    const preview = (data.choices?.[0]?.message?.content ?? "").slice(0, 180);
-    return { name: `Mistral Vision (${model})`, status: "PASS", detail: preview };
+    const data = (await res.json()) as {
+      choices?: Array<{
+        message?: { content?: string | Array<{ type?: string; text?: string }> };
+      }>;
+    };
+    const rawContent = data.choices?.[0]?.message?.content;
+    const text =
+      typeof rawContent === "string"
+        ? rawContent
+        : Array.isArray(rawContent)
+          ? rawContent
+              .filter((p) => p?.type === "text" && typeof p.text === "string")
+              .map((p) => p.text)
+              .join("\n")
+          : "";
+    const preview = text.slice(0, 220);
+    return { name: `Mistral Vision (${model})`, status: preview ? "PASS" : "FAIL", detail: preview };
   } catch (err) {
     return { name: "Mistral Vision", status: "FAIL", detail: String(err) };
   }

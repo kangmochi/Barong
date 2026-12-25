@@ -38,12 +38,14 @@ export const externalLinkProps = {
 export function sanitizeImageUrl(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  // Local static asset only — reject protocol-relative `//host` and `/\host`.
+  // Local static raster asset only — reject `//host`, `/\host`, and `.svg` paths.
   if (
     trimmed.startsWith("/") &&
     !trimmed.startsWith("//") &&
     !trimmed.startsWith("/\\")
   ) {
+    const pathPart = trimmed.split(/[?#]/, 1)[0];
+    if (/\.svg(\/|$)/i.test(pathPart)) return null;
     return trimmed;
   }
   if (/^data:image\/(png|jpe?g|webp|gif|avif);base64,/i.test(trimmed)) {

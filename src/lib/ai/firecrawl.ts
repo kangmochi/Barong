@@ -391,9 +391,11 @@ const BLOCKED_SOCIAL_HOSTS = [
   "linkedin.com",
 ];
 
-function isBlockedSocialHost(url: string): boolean {
+export function isBlockedSocialHost(url: string): boolean {
   try {
-    const host = new URL(url.toLowerCase()).hostname.replace(/^www\./, "");
+    const host = new URL(url.toLowerCase()).hostname
+      .replace(/\.+$/, "")
+      .replace(/^www\./, "");
     return BLOCKED_SOCIAL_HOSTS.some(
       (blocked) => host === blocked || host.endsWith(`.${blocked}`)
     );

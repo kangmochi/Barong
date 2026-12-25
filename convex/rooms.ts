@@ -125,7 +125,21 @@ export const createRoom = mutation({
     const MAX_STORAGE_BYTES = 10 * 1024 * 1024;
 
     let imageUrl = args.imageUrl?.trim() ?? "";
-    if (imageUrl) {
+    if (args.imageStorageId) {
+      const meta = await ctx.db.system.get(args.imageStorageId);
+      if (!meta) {
+        throw new Error("Uploaded image not found in storage.");
+      }
+      const ct = (meta.contentType ?? "").toLowerCase().split(";")[0].trim();
+      if (!ALLOWED_STORAGE_MIME.has(ct) || meta.size > MAX_STORAGE_BYTES) {
+        await ctx.storage.delete(args.imageStorageId);
+        throw new Error(
+          "Uploaded room photo must be JPG, PNG, or WebP and at most 10 MB."
+        );
+      }
+      // Always use the verified Convex storage URL whenever imageStorageId is provided
+      imageUrl = (await ctx.storage.getUrl(args.imageStorageId)) ?? "";
+    } else if (imageUrl) {
       const isAllowedLocal =
         /^\/images\/[a-z0-9._-]+\.(jpg|jpeg|png|webp)$/i.test(imageUrl);
       let isAllowedHttps = false;
@@ -143,20 +157,6 @@ export const createRoom = mutation({
           "Room imageUrl must be a valid https:// raster URL or bundled /images/* asset."
         );
       }
-    }
-    if (!imageUrl && args.imageStorageId) {
-      const meta = await ctx.db.system.get(args.imageStorageId);
-      if (!meta) {
-        throw new Error("Uploaded image not found in storage.");
-      }
-      const ct = (meta.contentType ?? "").toLowerCase().split(";")[0].trim();
-      if (!ALLOWED_STORAGE_MIME.has(ct) || meta.size > MAX_STORAGE_BYTES) {
-        await ctx.storage.delete(args.imageStorageId);
-        throw new Error(
-          "Uploaded room photo must be JPG, PNG, or WebP and at most 10 MB."
-        );
-      }
-      imageUrl = (await ctx.storage.getUrl(args.imageStorageId)) ?? "";
     }
     if (!imageUrl) {
       throw new Error("A room image is required (imageStorageId or imageUrl).");

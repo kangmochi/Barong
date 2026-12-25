@@ -117,13 +117,27 @@ export const createRoom = mutation({
       throw new Error("Room title must be between 2 and 120 characters.");
     }
 
+    const ALLOWED_STORAGE_MIME = new Set([
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+    ]);
+    const MAX_STORAGE_BYTES = 10 * 1024 * 1024;
+
     let imageUrl = args.imageUrl?.trim() ?? "";
     if (imageUrl) {
       const isAllowedLocal =
         /^\/images\/[a-z0-9._-]+\.(jpg|jpeg|png|webp)$/i.test(imageUrl);
-      const isAllowedHttps =
-        /^https:\/\/[^/\s]+\.[^/\s]+/i.test(imageUrl) &&
-        !/\.svg(\?|#|$)/i.test(imageUrl);
+      let isAllowedHttps = false;
+      try {
+        const parsed = new URL(imageUrl);
+        isAllowedHttps =
+          parsed.protocol === "https:" &&
+          parsed.hostname.includes(".") &&
+          !/\.svg(\/|$)/i.test(parsed.pathname);
+      } catch {
+        isAllowedHttps = false;
+      }
       if (!isAllowedLocal && !isAllowedHttps) {
         throw new Error(
           "Room imageUrl must be a valid https:// raster URL or bundled /images/* asset."
@@ -131,6 +145,17 @@ export const createRoom = mutation({
       }
     }
     if (!imageUrl && args.imageStorageId) {
+      const meta = await ctx.db.system.get(args.imageStorageId);
+      if (!meta) {
+        throw new Error("Uploaded image not found in storage.");
+      }
+      const ct = (meta.contentType ?? "").toLowerCase().split(";")[0].trim();
+      if (!ALLOWED_STORAGE_MIME.has(ct) || meta.size > MAX_STORAGE_BYTES) {
+        await ctx.storage.delete(args.imageStorageId);
+        throw new Error(
+          "Uploaded room photo must be JPG, PNG, or WebP and at most 10 MB."
+        );
+      }
       imageUrl = (await ctx.storage.getUrl(args.imageStorageId)) ?? "";
     }
     if (!imageUrl) {

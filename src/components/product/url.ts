@@ -38,8 +38,14 @@ export const externalLinkProps = {
 export function sanitizeImageUrl(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  // Local static asset only — explicitly reject protocol-relative `//host` URLs.
-  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+  // Local static asset only — reject protocol-relative `//host` and `/\host`.
+  if (
+    trimmed.startsWith("/") &&
+    !trimmed.startsWith("//") &&
+    !trimmed.startsWith("/\\")
+  ) {
+    return trimmed;
+  }
   if (/^data:image\/(png|jpe?g|webp|gif|avif);base64,/i.test(trimmed)) {
     return trimmed;
   }
@@ -49,7 +55,7 @@ export function sanitizeImageUrl(raw: string | null | undefined): string | null 
       if (
         url.protocol === "https:" &&
         url.hostname.includes(".") &&
-        !/\.svg$/i.test(url.pathname)
+        !/\.svg(\/|$)/i.test(url.pathname)
       ) {
         return url.toString();
       }

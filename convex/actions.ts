@@ -824,6 +824,9 @@ export const runMastraSourcing = action({
                   : {}),
               }
             );
+          const hasLiveSignal =
+            verified.livePriceUsd !== undefined ||
+            verified.inStock !== undefined;
           await ctx.runMutation(
             internal.verifications.completeBrowserVerification,
             {
@@ -838,17 +841,19 @@ export const runMastraSourcing = action({
               ...(screenshotUrl ? { screenshotUrl } : {}),
             }
           );
-          await ctx.runMutation(internal.pins.markProductVerified, {
-            productId,
-            verifiedAt: verified.checkedAt,
-            ...(verified.inStock !== undefined
-              ? { inStock: verified.inStock }
-              : {}),
-            ...(screenshotUrl
-              ? { verifiedScreenshotUrl: screenshotUrl }
-              : {}),
-          });
-          verifiedCount += 1;
+          if (hasLiveSignal) {
+            await ctx.runMutation(internal.pins.markProductVerified, {
+              productId,
+              verifiedAt: verified.checkedAt,
+              ...(verified.inStock !== undefined
+                ? { inStock: verified.inStock }
+                : {}),
+              ...(screenshotUrl
+                ? { verifiedScreenshotUrl: screenshotUrl }
+                : {}),
+            });
+            verifiedCount += 1;
+          }
         } catch {
           // Best-effort verification persistence.
         }

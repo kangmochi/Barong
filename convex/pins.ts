@@ -259,36 +259,42 @@ export const applyScanResult = internalMutation({
     const room = await ctx.db.get("rooms", args.roomId);
     if (!room) throw new Error("Room not found.");
 
-    // Idempotent rescan: replace prior pins and clean up associated products,
-    // votes, and browser verifications so rescanning never duplicates pins or
-    // leaves orphaned child records.
-    const oldPins = await ctx.db
-      .query("pins")
-      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
-      .take(100);
-    for (const oldPin of oldPins) {
-      await ctx.db.delete("pins", oldPin._id);
+    // Idempotent rescan: drain all prior pins, products, votes, and
+    // verifications in full batches so rescanning never duplicates pins or
+    // leaves orphaned child records regardless of table size.
+    while (true) {
+      const batch = await ctx.db
+        .query("pins")
+        .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+        .take(200);
+      if (batch.length === 0) break;
+      for (const row of batch) await ctx.db.delete("pins", row._id);
     }
-    const oldProducts = await ctx.db
-      .query("products")
-      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
-      .take(250);
-    for (const oldProduct of oldProducts) {
-      await ctx.db.delete("products", oldProduct._id);
+    while (true) {
+      const batch = await ctx.db
+        .query("products")
+        .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+        .take(200);
+      if (batch.length === 0) break;
+      for (const row of batch) await ctx.db.delete("products", row._id);
     }
-    const oldVotes = await ctx.db
-      .query("votes")
-      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
-      .take(300);
-    for (const oldVote of oldVotes) {
-      await ctx.db.delete("votes", oldVote._id);
+    while (true) {
+      const batch = await ctx.db
+        .query("votes")
+        .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+        .take(200);
+      if (batch.length === 0) break;
+      for (const row of batch) await ctx.db.delete("votes", row._id);
     }
-    const oldVerifications = await ctx.db
-      .query("browserVerifications")
-      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
-      .take(250);
-    for (const oldVerification of oldVerifications) {
-      await ctx.db.delete("browserVerifications", oldVerification._id);
+    while (true) {
+      const batch = await ctx.db
+        .query("browserVerifications")
+        .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+        .take(200);
+      if (batch.length === 0) break;
+      for (const row of batch) {
+        await ctx.db.delete("browserVerifications", row._id);
+      }
     }
 
     let nextNumber = 1;

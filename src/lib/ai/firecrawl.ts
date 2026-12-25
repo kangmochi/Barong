@@ -391,20 +391,19 @@ const BLOCKED_SOCIAL_HOSTS = [
   "linkedin.com",
 ];
 
-function isBlockedCategoryPage(url: string): boolean {
-  const lower = url.toLowerCase();
+function isBlockedSocialHost(url: string): boolean {
   try {
-    const host = new URL(lower).hostname.replace(/^www\./, "");
-    if (
-      BLOCKED_SOCIAL_HOSTS.some(
-        (blocked) => host === blocked || host.endsWith(`.${blocked}`)
-      )
-    ) {
-      return true;
-    }
+    const host = new URL(url.toLowerCase()).hostname.replace(/^www\./, "");
+    return BLOCKED_SOCIAL_HOSTS.some(
+      (blocked) => host === blocked || host.endsWith(`.${blocked}`)
+    );
   } catch {
     return true;
   }
+}
+
+function isBlockedCategoryPage(url: string): boolean {
+  const lower = url.toLowerCase();
   return (
     /\/(s|cat|category|categories|rooms|ideas|inspiration|blog|guides|search|b|browse|c|collections|departments|stores|market|clp|sb2|gp\/bestsellers)\b(\/|$|\?)/.test(lower) ||
     /[?&](q|k|query|search|searchTerm)=/i.test(lower)
@@ -450,6 +449,9 @@ function buildProduct(
   try {
     safeUrl = assertSafePublicUrl(rawUrl).toString();
   } catch {
+    return null;
+  }
+  if (isBlockedSocialHost(safeUrl)) {
     return null;
   }
   if (isBlockedCategoryPage(safeUrl) && !isLikelyProductPage(safeUrl)) {

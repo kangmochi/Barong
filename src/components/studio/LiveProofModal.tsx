@@ -66,7 +66,10 @@ export function LiveProofModal({
     : undefined;
   const livePriceUsd =
     verification.status === "failed" ? undefined : verification.livePriceUsd;
-  const verifiedAt = verification.checkedAt ?? product.verifiedAt;
+  const verifiedAt =
+    verification.status === "failed"
+      ? undefined
+      : (verification.checkedAt ?? product.verifiedAt);
 
   return (
     <div

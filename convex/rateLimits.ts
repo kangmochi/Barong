@@ -15,7 +15,8 @@ export const consumeRateLimit = internalMutation({
       v.literal("vision_scan"),
       v.literal("firecrawl_search"),
       v.literal("anchor_verify"),
-      v.literal("upload_url")
+      v.literal("upload_url"),
+      v.literal("vote")
     ),
     limit: v.number(),
     windowMs: v.number(),

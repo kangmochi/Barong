@@ -39,6 +39,32 @@ export const toggleVote = mutation({
       throw new Error("A voterKey or signed-in user is required to vote.");
     }
 
+    // Server-side rate limit against vote stuffing (derived from auth subject or guest bucket)
+    const rlUserKey = (identity?.subject ?? "guest:global").slice(0, 200);
+    const now = Date.now();
+    const rlLimit = identity ? 120 : 60;
+    const rlWindowMs = 60 * 60 * 1000;
+    const rlRow = await ctx.db
+      .query("rateLimits")
+      .withIndex("by_user_action", (q) =>
+        q.eq("userKey", rlUserKey).eq("action", "vote")
+      )
+      .first();
+    if (!rlRow) {
+      await ctx.db.insert("rateLimits", {
+        userKey: rlUserKey,
+        action: "vote",
+        windowStart: now,
+        count: 1,
+      });
+    } else if (now - rlRow.windowStart >= rlWindowMs) {
+      await ctx.db.patch("rateLimits", rlRow._id, { windowStart: now, count: 1 });
+    } else if (rlRow.count >= rlLimit) {
+      throw new Error("Voting rate limit reached. Please try again later.");
+    } else {
+      await ctx.db.patch("rateLimits", rlRow._id, { count: rlRow.count + 1 });
+    }
+
     const product = await ctx.db.get("products", args.productId);
     if (!product || product.roomId !== args.roomId) {
       throw new Error("Product does not belong to this room.");

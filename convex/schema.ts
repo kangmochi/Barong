@@ -141,7 +141,8 @@ export default defineSchema({
       v.literal("vision_scan"),
       v.literal("firecrawl_search"),
       v.literal("anchor_verify"),
-      v.literal("upload_url")
+      v.literal("upload_url"),
+      v.literal("vote")
     ),
     windowStart: v.number(),
     count: v.number(),

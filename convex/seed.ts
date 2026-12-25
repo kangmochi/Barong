@@ -566,6 +566,9 @@ export const resetDemoRooms = internalMutation({
           .withIndex("by_room", (q) => q.eq("roomId", existing._id))
           .take(250);
         for (const ver of oldVerifications) {
+          if (ver.screenshotStorageId) {
+            await ctx.storage.delete(ver.screenshotStorageId).catch(() => {});
+          }
           await ctx.db.delete("browserVerifications", ver._id);
         }
 

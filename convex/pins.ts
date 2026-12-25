@@ -293,6 +293,9 @@ export const applyScanResult = internalMutation({
         .take(200);
       if (batch.length === 0) break;
       for (const row of batch) {
+        if (row.screenshotStorageId) {
+          await ctx.storage.delete(row.screenshotStorageId).catch(() => {});
+        }
         await ctx.db.delete("browserVerifications", row._id);
       }
     }
@@ -494,6 +497,9 @@ export const storeSourcedProducts = internalMutation({
         .withIndex("by_product", (q) => q.eq("productId", product._id))
         .take(50);
       for (const ov of orphanVerifs) {
+        if (ov.screenshotStorageId) {
+          await ctx.storage.delete(ov.screenshotStorageId).catch(() => {});
+        }
         await ctx.db.delete("browserVerifications", ov._id);
       }
       await ctx.db.delete("products", product._id);

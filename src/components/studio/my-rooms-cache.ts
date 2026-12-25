@@ -25,7 +25,7 @@ export function mergeOwnedRoomPages(
         ? currentPageRooms
         : (pages[key] ?? []);
     for (const room of page) {
-      if (room.ownerId && room.ownerId !== ownerId) continue;
+      if (room.ownerId !== ownerId) continue;
       byId.set(room._id, room);
     }
   }

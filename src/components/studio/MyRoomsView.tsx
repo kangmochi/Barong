@@ -70,7 +70,7 @@ export function OwnedRoomsList({ user }: { user: AuthUserSummary }) {
     }
     const key = activeCursor ?? "__first__";
     const ownerScoped = currentPageRooms.filter(
-      (room) => !room.ownerId || room.ownerId === ownerId
+      (room) => room.ownerId === ownerId
     );
     setPagesByOwner((prev) => ({
       ...prev,

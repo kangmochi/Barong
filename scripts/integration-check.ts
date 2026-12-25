@@ -1043,7 +1043,222 @@ async function testRc07DurableVoteReconciliation() {
     leaseOwner: "runner_A",
   });
 
-  console.log("  [PASS] RC-07 actual production vote reconciliation (all 7 acceptance invariants)");
+  // 7.8 Hard-crash lease expiry recovery (no releaseReconciliationLease called)
+  const hLeaseExp = new InMemoryConvexHarness();
+  const leRoom = hLeaseExp.insertDirect("rooms", {
+    slug: "lease-exp-room",
+    title: "Lease Expiry Room",
+    mode: "sourcing",
+    isDemo: false,
+    isPublic: true,
+    ownerId: "user_le",
+    collaboratorIds: [],
+    imageUrl: "/images/hero-bale-bali.jpg",
+    scanStatus: "ready",
+    currency: "USD",
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  }) as Id<"rooms">;
+  const lePin = hLeaseExp.insertDirect("pins", {
+    roomId: leRoom,
+    pinNumber: 1,
+    label: "Cabinet",
+    category: "storage",
+    xPercent: 50,
+    yPercent: 50,
+    searchQuery: "cabinet",
+    sourcingStatus: "ready",
+    createdAt: Date.now(),
+  }) as Id<"pins">;
+  const leProds: Id<"products">[] = [];
+  for (let i = 0; i < 3; i += 1) {
+    const pid = hLeaseExp.insertDirect("products", {
+      pinId: lePin,
+      roomId: leRoom,
+      kind: "match",
+      tier: "balanced",
+      title: `LE Prod ${i}`,
+      storeName: "IKEA",
+      productUrl: `https://www.ikea.com/us/en/p/le-${i}/`,
+      priceUsd: 80 + i,
+      sourceProvider: "firecrawl",
+      voteCount: 0,
+      createdAt: Date.now(),
+    }) as Id<"products">;
+    leProds.push(pid);
+    for (let v = 0; v < i + 2; v += 1) {
+      hLeaseExp.insertDirect("votes", {
+        roomId: leRoom,
+        productId: pid,
+        voterKey: `lev_${i}_${v}`,
+        createdAt: Date.now(),
+      });
+    }
+  }
+  const leT0 = 1_700_300_000_000;
+  // Simulate Runner A acquiring lease, completing 1 product batch, then dying BEFORE releaseReconciliationLease.
+  const acquiredA = await withMockedNow(leT0, () =>
+    hLeaseExp.runMutation<{ acquired: boolean; runId: string }>(
+      acquireReconciliationLease,
+      {
+        jobKey: DEFAULT_VOTE_RECONCILE_JOB_KEY,
+        leaseOwner: "hard_crashed_runner_A",
+        leaseDurationMs: 5_000,
+      }
+    )
+  );
+  assert.equal(acquiredA.acquired, true);
+  const step1 = await withMockedNow(leT0, () =>
+    hLeaseExp.runMutation<{ isDone: boolean; productsScanned: number }>(
+      backfillProductVoteCounts,
+      {
+        jobKey: DEFAULT_VOTE_RECONCILE_JOB_KEY,
+        leaseOwner: "hard_crashed_runner_A",
+        leaseDurationMs: 5_000,
+        batchSize: 1,
+        maxVotePagesPerRun: 5,
+        dryRun: false,
+      }
+    )
+  );
+  assert.equal(step1.isDone, false);
+  assert.equal(step1.productsScanned, 1);
+
+  // Before lease expiry (t0 + 2s), Runner B is blocked by active lease
+  const blockedB = await withMockedNow(leT0 + 2_000, () =>
+    hLeaseExp.runAction<{ skippedDueToActiveLease: boolean }>(
+      runVoteBackfillAndReconcile,
+      {
+        jobKey: DEFAULT_VOTE_RECONCILE_JOB_KEY,
+        leaseOwner: "recovery_runner_B",
+        maxBatches: 10,
+        batchSize: 1,
+        dryRun: false,
+      }
+    )
+  );
+  assert.equal(blockedB.skippedDueToActiveLease, true);
+
+  // After lease expiry (t0 + 6s), Runner B takes over expired lease and resumes remaining 2 products
+  const takeoverB = await withMockedNow(leT0 + 6_000, () =>
+    hLeaseExp.runAction<{
+      skippedDueToActiveLease: boolean;
+      resumedFromCheckpoint: boolean;
+      runId: string;
+      totalProductsScanned: number;
+      isDone: boolean;
+    }>(runVoteBackfillAndReconcile, {
+      jobKey: DEFAULT_VOTE_RECONCILE_JOB_KEY,
+      leaseOwner: "recovery_runner_B",
+      maxBatches: 10,
+      batchSize: 1,
+      dryRun: false,
+    })
+  );
+  assert.equal(takeoverB.skippedDueToActiveLease, false);
+  assert.equal(takeoverB.resumedFromCheckpoint, true);
+  assert.equal(takeoverB.runId, acquiredA.runId);
+  assert.equal(takeoverB.totalProductsScanned, 2);
+  assert.equal(takeoverB.isDone, true);
+  for (let i = 0; i < leProds.length; i += 1) {
+    assert.equal(hLeaseExp.getDirect("products", leProds[i])?.voteCount, i + 2);
+  }
+
+  // 7.9 Scheduled continuation loop execution (harness replays ctx.scheduler.runAfter payloads)
+  const hSched = new InMemoryConvexHarness();
+  const sRoom = hSched.insertDirect("rooms", {
+    slug: "sched-room",
+    title: "Sched Room",
+    mode: "sourcing",
+    isDemo: false,
+    isPublic: true,
+    ownerId: "user_sched",
+    collaboratorIds: [],
+    imageUrl: "/images/hero-bale-bali.jpg",
+    scanStatus: "ready",
+    currency: "USD",
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  }) as Id<"rooms">;
+  const sPin = hSched.insertDirect("pins", {
+    roomId: sRoom,
+    pinNumber: 1,
+    label: "Stool",
+    category: "chair",
+    xPercent: 50,
+    yPercent: 50,
+    searchQuery: "stool",
+    sourcingStatus: "ready",
+    createdAt: Date.now(),
+  }) as Id<"pins">;
+  const schedProds: Id<"products">[] = [];
+  for (let i = 0; i < 5; i += 1) {
+    const pid = hSched.insertDirect("products", {
+      pinId: sPin,
+      roomId: sRoom,
+      kind: "match",
+      tier: "balanced",
+      title: `Sched Prod ${i}`,
+      storeName: "IKEA",
+      productUrl: `https://www.ikea.com/us/en/p/sched-${i}/`,
+      priceUsd: 40 + i,
+      sourceProvider: "firecrawl",
+      voteCount: 0,
+      createdAt: Date.now(),
+    }) as Id<"products">;
+    schedProds.push(pid);
+    for (let v = 0; v < i + 1; v += 1) {
+      hSched.insertDirect("votes", {
+        roomId: sRoom,
+        productId: pid,
+        voterKey: `sv_${i}_${v}`,
+        createdAt: Date.now(),
+      });
+    }
+  }
+  const initialSched = await hSched.runAction<{
+    runId: string;
+    isDone: boolean;
+    continuationScheduled: boolean;
+  }>(runVoteBackfillAndReconcile, {
+    maxBatches: 1,
+    batchSize: 2,
+    maxVotePagesPerRun: 5,
+    dryRun: false,
+    scheduleContinuation: true,
+  });
+  assert.equal(initialSched.isDone, false);
+  assert.equal(initialSched.continuationScheduled, true);
+  let replayed = 0;
+  let lastSchedDone: boolean = initialSched.isDone;
+  while (hSched.scheduledCalls.length > 0 && replayed < 10) {
+    const nextCall = hSched.scheduledCalls.shift()!;
+    assert.equal(nextCall.name, "votes:runVoteBackfillAndReconcile");
+    assert.equal(nextCall.delayMs, 5_000);
+    const nextRes = await hSched.runAction<{
+      runId: string;
+      resumedFromCheckpoint: boolean;
+      isDone: boolean;
+      continuationScheduled: boolean;
+    }>(runVoteBackfillAndReconcile, nextCall.args);
+    assert.equal(nextRes.resumedFromCheckpoint, true);
+    assert.equal(nextRes.runId, initialSched.runId);
+    lastSchedDone = nextRes.isDone;
+    replayed += 1;
+  }
+  assert.equal(lastSchedDone, true, "Scheduled continuation replay finishes all products");
+  assert.equal(
+    hSched.scheduledCalls.length,
+    0,
+    "No extra continuation scheduled after isDone=true"
+  );
+  for (let i = 0; i < schedProds.length; i += 1) {
+    assert.equal(hSched.getDirect("products", schedProds[i])?.voteCount, i + 1);
+  }
+
+  console.log(
+    "  [PASS] RC-07 actual production vote reconciliation (all 9 invariants incl. lease expiry & scheduled continuation replay)"
+  );
 }
 
 async function testRc06ActualCleanupExpiredUploads() {
@@ -1589,6 +1804,41 @@ async function testRc08Rc10ActualPaginationIsolationAndCaps() {
   assert.ok(
     mergedB.every((r) => r.ownerId === "workos_B"),
     "Account B must NEVER see cached Account A rooms on direct switch"
+  );
+
+  // Strict owner filter: unowned rooms (ownerId === undefined) MUST NOT enter My Rooms cache
+  const unownedRoom: Doc<"rooms"> = {
+    ...pageB.rooms[0],
+    _id: "rooms_unowned_guest" as Id<"rooms">,
+    slug: "guest-unowned-room",
+    title: "Guest Unowned Room",
+    ownerId: undefined,
+  };
+  const mixedLivePage: Doc<"rooms">[] = [
+    unownedRoom,
+    pageB.rooms[0],
+    mergedA[0],
+  ];
+  const strictOwnerResult = mergeOwnedRoomPages(
+    "workos_B",
+    {
+      workos_B: {
+        __first__: [unownedRoom, pageB.rooms[1], mergedA[1]],
+      },
+    },
+    { workos_B: ["__first__"] },
+    "__live__",
+    mixedLivePage,
+    true
+  );
+  assert.equal(
+    strictOwnerResult.length,
+    2,
+    "Only rooms with strict room.ownerId === ownerId may appear in My Rooms"
+  );
+  assert.ok(
+    strictOwnerResult.every((r) => r.ownerId === "workos_B"),
+    "Unowned rooms (ownerId=undefined) and Account A rooms must be excluded"
   );
 
   // RC-10: Room caps & accurate truncation signals (105 pins, 205 products)

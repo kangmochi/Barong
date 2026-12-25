@@ -1,6 +1,7 @@
 "use client";
 
-import { ArrowLeftRight, Tag } from "lucide-react";
+import { ArrowLeftRight, ShieldCheck, Tag } from "lucide-react";
+import type { Id } from "@convex/_generated/dataModel";
 import type { PinWithProducts, ProductDoc } from "@/components/convex/functions";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { cn } from "@/components/ui/cn";
@@ -15,16 +16,22 @@ export function DupePanel({
   pin,
   currency,
   currentProductId,
+  verifyingProductId,
   actionsDisabled = false,
+  sourcingDisabled = false,
   onSwap,
+  onVerify,
   onFindDupes,
   className,
 }: {
   pin: PinWithProducts;
   currency: CurrencyCode;
   currentProductId?: string;
+  verifyingProductId?: Id<"products"> | null;
   actionsDisabled?: boolean;
+  sourcingDisabled?: boolean;
   onSwap?: (product: ProductDoc) => void;
+  onVerify?: (product: ProductDoc) => void;
   onFindDupes?: (pin: PinWithProducts) => void;
   className?: string;
 }) {
@@ -46,12 +53,14 @@ export function DupePanel({
         {onFindDupes ? (
           <button
             type="button"
-            disabled={actionsDisabled}
+            disabled={actionsDisabled || sourcingDisabled}
             onClick={() => onFindDupes(pin)}
             title={
               actionsDisabled
                 ? "Connect the Convex backend to search alternatives"
-                : "Re-run sourcing for this pin"
+                : sourcingDisabled
+                  ? "Demo rooms are read-only. Upload your own room to refresh sourcing."
+                  : "Re-run sourcing for this pin"
             }
             className="rounded-full border border-emerald-300/30 px-3 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-300/10 disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -108,9 +117,22 @@ export function DupePanel({
                     Store
                   </a>
                 ) : null}
+                {onVerify ? (
+                  <button
+                    type="button"
+                    disabled={actionsDisabled || verifyingProductId === dupe._id}
+                    onClick={() => onVerify(dupe)}
+                    title="Verify live price and stock with Anchor Browser"
+                    aria-label={`Verify ${dupe.title} live`}
+                    className="inline-flex items-center gap-1 rounded-full border border-sky-300/30 bg-sky-300/10 px-2.5 py-1.5 text-[11px] font-medium text-sky-200 transition hover:bg-sky-300/20 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                    {verifyingProductId === dupe._id ? "…" : "Verify"}
+                  </button>
+                ) : null}
                 <button
                   type="button"
-                  disabled={actionsDisabled || isCurrent}
+                  disabled={isCurrent}
                   onClick={() => onSwap?.(dupe)}
                   className="inline-flex items-center gap-1 rounded-full bg-emerald-300/15 px-3 py-1.5 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-300/25 disabled:cursor-not-allowed disabled:opacity-40"
                 >

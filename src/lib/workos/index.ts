@@ -1,6 +1,7 @@
 import {
   getSignInUrl,
   getSignUpUrl,
+  refreshSession,
   signOut,
   withAuth,
 } from "@workos-inc/authkit-nextjs";
@@ -32,6 +33,19 @@ export async function getSession(): Promise<UserInfo | NoUserInfo> {
     return await withAuth();
   } catch {
     return GUEST_SESSION;
+  }
+}
+
+/**
+ * Forces a fresh WorkOS AuthKit session/token refresh when Convex requests
+ * `forceRefreshToken: true`, degrading safely to the current session on error.
+ */
+export async function getRefreshedSession(): Promise<UserInfo | NoUserInfo> {
+  if (!isWorkosConfigured()) return GUEST_SESSION;
+  try {
+    return await refreshSession({ ensureSignedIn: false });
+  } catch {
+    return await getSession();
   }
 }
 

@@ -41,10 +41,14 @@ const PRIVATE_HOST_PATTERNS = [
   /\.localhost$/i,
   /^127\./,
   /^10\./,
+  /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./, // CGNAT 100.64.0.0/10
   /^192\.168\./,
   /^169\.254\./,
   /^172\.(1[6-9]|2\d|3[01])\./,
+  /^198\.1[89]\./, // Benchmark 198.18.0.0/15
+  /^(22[4-9]|23\d|24\d|25[0-5])\./, // Multicast & reserved
   /^0\./,
+  /^\[?::\]?$/, // IPv6 unspecified ::
   /^\[?::1\]?$/,
   /^\[?::ffff:/i, // IPv4-mapped IPv6 (e.g. [::ffff:127.0.0.1])
   /^\[?0*:0*:0*:0*:0*:ffff:/i,
@@ -237,16 +241,19 @@ function normalizeSearchResults(
   return [];
 }
 
-function storeNameFromUrl(rawUrl: string): string {
+export function storeNameFromUrl(rawUrl: string): string {
   try {
-    const host = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, "");
+    const host = new URL(rawUrl).hostname
+      .toLowerCase()
+      .replace(/\.+$/, "")
+      .replace(/^www\./, "");
     if (STORE_NAMES[host]) return STORE_NAMES[host];
-    const parts = host.split(".");
-    const root = parts.length >= 2 ? parts[parts.length - 2] : host;
-    const matchedKey = Object.keys(STORE_NAMES).find((domain) =>
-      host.endsWith(domain)
+    const matchedKey = Object.keys(STORE_NAMES).find(
+      (domain) => host === domain || host.endsWith(`.${domain}`)
     );
     if (matchedKey) return STORE_NAMES[matchedKey];
+    const parts = host.split(".");
+    const root = parts.length >= 2 ? parts[parts.length - 2] : host;
     return root.charAt(0).toUpperCase() + root.slice(1);
   } catch {
     return "Online Store";
@@ -279,18 +286,47 @@ function cleanTitle(rawTitle: string | undefined, url: string): string {
   return title.slice(0, 180);
 }
 
-function parsePriceValue(value: unknown): number | undefined {
+export function parsePriceValue(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) {
     return Math.round(value * 100) / 100;
   }
-  if (typeof value === "string") {
-    const match = /(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/.exec(
-      value.replace(/[^\d.,]/g, " ")
-    );
-    if (match) {
-      const num = Number.parseFloat(match[1].replace(/,/g, ""));
-      if (Number.isFinite(num) && num > 0) return Math.round(num * 100) / 100;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  // Reject non-USD high-denomination currency strings (e.g. IDR Rp, JPY, KRW)
+  // so they are never misparsed as small USD amounts.
+  if (/\b(Rp|IDR|JPY|KRW|VND)\b|¥|₩/i.test(trimmed)) return undefined;
+
+  const numToken = /(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)/.exec(
+    trimmed
+  );
+  if (!numToken) return undefined;
+  let normalized = numToken[1];
+  const hasComma = normalized.includes(",");
+  const hasDot = normalized.includes(".");
+
+  if (hasComma && hasDot) {
+    // European "1.299,00" vs US "1,299.00" — last separator is the decimal point
+    if (normalized.lastIndexOf(",") > normalized.lastIndexOf(".")) {
+      normalized = normalized.replace(/\./g, "").replace(",", ".");
+    } else {
+      normalized = normalized.replace(/,/g, "");
     }
+  } else if (hasComma) {
+    // "1299,00" (2 decimal digits) vs "1,299" (3 thousands digits)
+    if (/,\d{1,2}$/.test(normalized) && !/,\d{3}$/.test(normalized)) {
+      normalized = normalized.replace(",", ".");
+    } else {
+      normalized = normalized.replace(/,/g, "");
+    }
+  } else if (/^\d{1,3}(?:\.\d{3})+$/.test(normalized)) {
+    // Pure dot-thousands like "1.299.000"
+    normalized = normalized.replace(/\./g, "");
+  }
+
+  const num = Number.parseFloat(normalized);
+  if (Number.isFinite(num) && num > 0 && num <= 200_000) {
+    return Math.round(num * 100) / 100;
   }
   return undefined;
 }

@@ -1,7 +1,7 @@
 # Barong
 
-> **Pin every piece. Stage your dream room.**
-> Drop any room photo — furnished or empty — to pin every furniture piece with Mistral Vision, source real store listings and cheaper dupes with Firecrawl v2 + Mastra, verify live stock and prices with Anchor Browser, and collaborate in real time with Convex and WorkOS.
+> **Pin every piece, stage your dream room.**
+> Drop any room photo, furnished or empty, to pin every furniture piece with Mistral 5 Flash, source real store listings and affordable alternatives with Firecrawl v2 + Mastra, verify live stock and prices with Anchor Browser, and collaborate in real time with Convex and WorkOS.
 
 Inspired by authentic Indonesian traditional architecture (**Bale Bali** & **Joglo Jawa**) and built from scratch for **Build Break** (`https://buildbreak.sh`).
 
@@ -14,7 +14,7 @@ Inspired by authentic Indonesian traditional architecture (**Bale Bali** & **Jog
 - **Sentry (`@sentry/nextjs`)** — Client, server, and edge error monitoring plus custom performance spans (`barong.scan`, `barong.sourcing`, `barong.verification`, `barong.upload`).
 
 ## Vision AI
-- **Mistral Vision** (`MISTRAL_VISION_MODEL`, default `mistral-small-latest`) — Structured JSON furniture detection and Point-to-Scan coordinates.
+- **Mistral Vision** (`MISTRAL_VISION_MODEL`, default `mistral-5-flash` with `mistral-small-latest` fallback) — Structured JSON furniture detection and Point-to-Scan coordinates.
 
 ## Getting Started
 1. Copy `.env.example` to `.env.local` and fill in your keys.

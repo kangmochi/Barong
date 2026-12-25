@@ -26,11 +26,21 @@ function canViewRoom(room: Doc<"rooms">, subject?: string): boolean {
   return room.ownerId === subject || room.collaboratorIds.includes(subject);
 }
 
-function canEditPins(room: Doc<"rooms">, subject?: string): boolean {
-  if (room.isDemo) return room.mode === "staging";
-  if (room.ownerId === undefined) return true; // guest workspace room
-  if (!subject) return false;
-  return room.ownerId === subject || room.collaboratorIds.includes(subject);
+function canEditPins(
+  room: Doc<"rooms">,
+  subject?: string,
+  guestKey?: string
+): boolean {
+  // Demo rooms are strictly read-only on the server so visitors cannot corrupt
+  // shared demo state (interactive swaps/staging on demos stay client-local).
+  if (room.isDemo) return false;
+  if (room.ownerId) {
+    if (!subject) return false;
+    return room.ownerId === subject || room.collaboratorIds.includes(subject);
+  }
+  return Boolean(
+    room.guestOwnerKey && guestKey && guestKey.trim() === room.guestOwnerKey
+  );
 }
 
 function assertCategory(category: string): void {
@@ -106,13 +116,50 @@ export const addManualPin = mutation({
     yPercent: v.number(),
     searchQuery: v.optional(v.string()),
     pinNumber: v.optional(v.number()),
+    guestKey: v.optional(v.string()),
   },
   handler: async (ctx, args): Promise<Id<"pins">> => {
     const room = await ctx.db.get("rooms", args.roomId);
     if (!room) throw new Error("Room not found.");
     const identity = await ctx.auth.getUserIdentity();
-    if (!canEditPins(room, identity?.subject)) {
-      throw new Error("Sign in as the room owner to add pins.");
+    if (!canEditPins(room, identity?.subject, args.guestKey)) {
+      throw new Error(
+        room.isDemo
+          ? "Demo rooms are read-only. Upload your own room to save pins."
+          : "Only the room creator or a collaborator can add pins."
+      );
+    }
+
+    // Server-side rate limit on manual pin writes
+    const rlKey = (
+      identity?.subject ??
+      (args.guestKey?.trim() ? `guest_actor:${args.guestKey.trim()}` : "guest:global")
+    ).slice(0, 200);
+    const rlNow = Date.now();
+    const rlLimit = identity ? 80 : 40;
+    const rlWindowMs = 60 * 60 * 1000;
+    const rlRow = await ctx.db
+      .query("rateLimits")
+      .withIndex("by_user_action", (q) =>
+        q.eq("userKey", rlKey).eq("action", "pin_write")
+      )
+      .first();
+    if (!rlRow) {
+      await ctx.db.insert("rateLimits", {
+        userKey: rlKey,
+        action: "pin_write",
+        windowStart: rlNow,
+        count: 1,
+      });
+    } else if (rlNow - rlRow.windowStart >= rlWindowMs) {
+      await ctx.db.patch("rateLimits", rlRow._id, {
+        windowStart: rlNow,
+        count: 1,
+      });
+    } else if (rlRow.count >= rlLimit) {
+      throw new Error("Pin creation rate limit reached. Try again later.");
+    } else {
+      await ctx.db.patch("rateLimits", rlRow._id, { count: rlRow.count + 1 });
     }
 
     const label = args.label.replace(/\s+/g, " ").trim().slice(0, 80);
@@ -126,7 +173,16 @@ export const addManualPin = mutation({
     );
 
     let pinNumber = args.pinNumber;
-    if (pinNumber === undefined) {
+    const existingPinWithNumber =
+      pinNumber !== undefined && Number.isFinite(pinNumber) && pinNumber >= 1
+        ? await ctx.db
+            .query("pins")
+            .withIndex("by_room_number", (q) =>
+              q.eq("roomId", args.roomId).eq("pinNumber", Math.floor(pinNumber!))
+            )
+            .first()
+        : null;
+    if (pinNumber === undefined || existingPinWithNumber) {
       const lastPin = await ctx.db
         .query("pins")
         .withIndex("by_room_number", (q) => q.eq("roomId", args.roomId))
@@ -178,6 +234,7 @@ export const selectProductForPin = mutation({
   args: {
     pinId: v.id("pins"),
     productId: v.id("products"),
+    guestKey: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const pin = await ctx.db.get("pins", args.pinId);
@@ -185,8 +242,12 @@ export const selectProductForPin = mutation({
     const room = await ctx.db.get("rooms", pin.roomId);
     if (!room) throw new Error("Room not found.");
     const identity = await ctx.auth.getUserIdentity();
-    if (!room.isDemo && !canEditPins(room, identity?.subject)) {
-      throw new Error("Only the room owner or a collaborator can pick products.");
+    if (!canEditPins(room, identity?.subject, args.guestKey)) {
+      throw new Error(
+        room.isDemo
+          ? "Demo rooms are read-only on the server."
+          : "Only the room owner or a collaborator can pick products."
+      );
     }
     const product = await ctx.db.get("products", args.productId);
     if (!product || product.pinId !== args.pinId) {
@@ -200,37 +261,52 @@ export const selectProductForPin = mutation({
 });
 
 export const deletePin = mutation({
-  args: { pinId: v.id("pins") },
+  args: {
+    pinId: v.id("pins"),
+    guestKey: v.optional(v.string()),
+  },
   handler: async (ctx, args) => {
     const pin = await ctx.db.get("pins", args.pinId);
     if (!pin) return null;
     const room = await ctx.db.get("rooms", pin.roomId);
     if (!room) throw new Error("Room not found.");
     const identity = await ctx.auth.getUserIdentity();
-    if (!canEditPins(room, identity?.subject)) {
+    if (!canEditPins(room, identity?.subject, args.guestKey)) {
       throw new Error("Only the room owner or a collaborator can delete pins.");
     }
 
-    const products = await ctx.db
-      .query("products")
-      .withIndex("by_pin", (q) => q.eq("pinId", args.pinId))
-      .take(100);
-    for (const product of products) {
-      const votes = await ctx.db
-        .query("votes")
-        .withIndex("by_product", (q) => q.eq("productId", product._id))
-        .take(200);
-      for (const vote of votes) {
-        await ctx.db.delete("votes", vote._id);
+    while (true) {
+      const products = await ctx.db
+        .query("products")
+        .withIndex("by_pin", (q) => q.eq("pinId", args.pinId))
+        .take(100);
+      if (products.length === 0) break;
+      for (const product of products) {
+        while (true) {
+          const votes = await ctx.db
+            .query("votes")
+            .withIndex("by_product", (q) => q.eq("productId", product._id))
+            .take(200);
+          if (votes.length === 0) break;
+          for (const vote of votes) {
+            await ctx.db.delete("votes", vote._id);
+          }
+        }
+        while (true) {
+          const verifications = await ctx.db
+            .query("browserVerifications")
+            .withIndex("by_product", (q) => q.eq("productId", product._id))
+            .take(100);
+          if (verifications.length === 0) break;
+          for (const verification of verifications) {
+            if (verification.screenshotStorageId) {
+              await ctx.storage.delete(verification.screenshotStorageId).catch(() => {});
+            }
+            await ctx.db.delete("browserVerifications", verification._id);
+          }
+        }
+        await ctx.db.delete("products", product._id);
       }
-      const verifications = await ctx.db
-        .query("browserVerifications")
-        .withIndex("by_product", (q) => q.eq("productId", product._id))
-        .take(50);
-      for (const verification of verifications) {
-        await ctx.db.delete("browserVerifications", verification._id);
-      }
-      await ctx.db.delete("products", product._id);
     }
     await ctx.db.delete("pins", args.pinId);
     return null;
@@ -438,6 +514,7 @@ export const storeSourcedProducts = internalMutation({
   args: {
     pinId: v.id("pins"),
     roomId: v.id("rooms"),
+    recommendedProductUrl: v.optional(v.string()),
     products: v.array(
       v.object({
         kind: v.union(v.literal("match"), v.literal("dupe")),
@@ -568,13 +645,29 @@ export const storeSourcedProducts = internalMutation({
     }
 
     const productIds = saved.map((entry) => entry.productId);
-    let selectedProductId: Id<"products"> | null = keptSelected?._id ?? null;
+    // Respect Mastra budget-optimizer recommendation when provided so the
+    // persisted UI selection matches the workflow's optimized totalUsd.
+    const recommendedEntry = args.recommendedProductUrl
+      ? (saved.find(
+          (entry) =>
+            entry.productUrl.toLowerCase() ===
+            args.recommendedProductUrl!.toLowerCase()
+        ) ??
+        (keptSelected &&
+        keptSelected.productUrl.toLowerCase() ===
+          args.recommendedProductUrl.toLowerCase()
+          ? { productId: keptSelected._id }
+          : undefined))
+      : undefined;
+
+    let selectedProductId: Id<"products"> | null =
+      recommendedEntry?.productId ?? keptSelected?._id ?? null;
     if (!selectedProductId && saved.length > 0) {
       const firstMatch = saved.find((entry) => entry.kind === "match");
       selectedProductId = firstMatch?.productId ?? saved[0].productId;
     }
 
-    if (productIds.length > 0 && !keptSelected && selectedProductId) {
+    if (selectedProductId) {
       await ctx.db.patch("pins", args.pinId, {
         sourcingStatus: "ready",
         selectedProductId,
@@ -610,6 +703,7 @@ export const markProductVerified = internalMutation({
   args: {
     productId: v.id("products"),
     verifiedAt: v.number(),
+    livePriceUsd: v.optional(v.number()),
     inStock: v.optional(v.boolean()),
     verifiedScreenshotUrl: v.optional(v.string()),
   },
@@ -618,9 +712,17 @@ export const markProductVerified = internalMutation({
     if (!product) return null;
     const patch: {
       verifiedAt: number;
+      priceUsd?: number;
       inStock?: boolean;
       verifiedScreenshotUrl?: string;
     } = { verifiedAt: args.verifiedAt };
+    if (
+      args.livePriceUsd !== undefined &&
+      Number.isFinite(args.livePriceUsd) &&
+      args.livePriceUsd > 0
+    ) {
+      patch.priceUsd = Math.round(args.livePriceUsd * 100) / 100;
+    }
     if (args.inStock !== undefined) patch.inStock = args.inStock;
     if (args.verifiedScreenshotUrl) {
       patch.verifiedScreenshotUrl = args.verifiedScreenshotUrl.slice(0, 1000);

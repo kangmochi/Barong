@@ -25,6 +25,9 @@ export const createBrowserVerification = internalMutation({
 export const completeBrowserVerification = internalMutation({
   args: {
     verificationId: v.id("browserVerifications"),
+    status: v.optional(
+      v.union(v.literal("completed"), v.literal("no_signal"))
+    ),
     livePriceUsd: v.optional(v.number()),
     inStock: v.optional(v.boolean()),
     screenshotStorageId: v.optional(v.id("_storage")),
@@ -32,13 +35,13 @@ export const completeBrowserVerification = internalMutation({
   },
   handler: async (ctx, args) => {
     const patch: {
-      status: "completed";
+      status: "completed" | "no_signal";
       updatedAt: number;
       livePriceUsd?: number;
       inStock?: boolean;
       screenshotStorageId?: typeof args.screenshotStorageId;
       screenshotUrl?: string;
-    } = { status: "completed", updatedAt: Date.now() };
+    } = { status: args.status ?? "completed", updatedAt: Date.now() };
     if (args.livePriceUsd !== undefined) patch.livePriceUsd = args.livePriceUsd;
     if (args.inStock !== undefined) patch.inStock = args.inStock;
     if (args.screenshotStorageId !== undefined) {

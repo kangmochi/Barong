@@ -58,14 +58,21 @@ function validateBudget(input?: number): number | undefined {
   return Math.round(input * 100) / 100;
 }
 
+function stripPrivateRoomFields(room: Doc<"rooms">) {
+  const { guestOwnerKey: _secret, ...publicRoom } = room;
+  void _secret;
+  return publicRoom;
+}
+
 export const listDemoRooms = query({
   args: {},
   handler: async (ctx) => {
-    return await ctx.db
+    const rooms = await ctx.db
       .query("rooms")
       .withIndex("by_demo", (q) => q.eq("isDemo", true))
       .order("asc")
       .take(20);
+    return rooms.map(stripPrivateRoomFields);
   },
 });
 
@@ -74,11 +81,12 @@ export const listMyRooms = query({
   handler: async (ctx) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return [];
-    return await ctx.db
+    const rooms = await ctx.db
       .query("rooms")
       .withIndex("by_owner", (q) => q.eq("ownerId", identity.subject))
       .order("desc")
       .take(50);
+    return rooms.map(stripPrivateRoomFields);
   },
 });
 
@@ -96,7 +104,7 @@ export const getRoomBySlug = query({
     if (!canViewRoom(room, identity?.subject)) {
       throw new Error("Not authorized to view this room.");
     }
-    return room;
+    return stripPrivateRoomFields(room);
   },
 });
 
@@ -108,13 +116,63 @@ export const createRoom = mutation({
     imageStorageId: v.optional(v.id("_storage")),
     imageUrl: v.optional(v.string()),
     ownerName: v.optional(v.string()),
+    guestOwnerKey: v.optional(v.string()),
     currency: v.optional(v.string()),
     budgetLimitUsd: v.optional(v.number()),
   },
-  handler: async (ctx, args): Promise<Id<"rooms">> => {
+  handler: async (
+    ctx,
+    args
+  ): Promise<{ roomId: Id<"rooms">; slug: string }> => {
     const title = args.title.replace(/\s+/g, " ").trim();
     if (title.length < 2 || title.length > 120) {
+      if (args.imageStorageId) {
+        await ctx.storage.delete(args.imageStorageId).catch(() => {});
+      }
       throw new Error("Room title must be between 2 and 120 characters.");
+    }
+
+    const identity = await ctx.auth.getUserIdentity();
+    const guestOwnerKey = args.guestOwnerKey?.trim();
+    if (!identity && (!guestOwnerKey || guestOwnerKey.length < 16)) {
+      if (args.imageStorageId) {
+        await ctx.storage.delete(args.imageStorageId).catch(() => {});
+      }
+      throw new Error(
+        "A valid guest session key (or WorkOS sign-in) is required to create a room."
+      );
+    }
+    // Rate-limit room creation (reuses upload_url window bucket per identity/guest)
+    if (!args.imageStorageId) {
+      const rlKey = (identity?.subject ?? "guest:global").slice(0, 200);
+      const rlNow = Date.now();
+      const rlExisting = await ctx.db
+        .query("rateLimits")
+        .withIndex("by_user_action", (q) =>
+          q.eq("userKey", rlKey).eq("action", "upload_url")
+        )
+        .first();
+      const rlLimit = identity ? 40 : 20;
+      const rlWindow = 60 * 60 * 1000;
+      if (!rlExisting) {
+        await ctx.db.insert("rateLimits", {
+          userKey: rlKey,
+          action: "upload_url",
+          windowStart: rlNow,
+          count: 1,
+        });
+      } else if (rlNow - rlExisting.windowStart >= rlWindow) {
+        await ctx.db.patch("rateLimits", rlExisting._id, {
+          windowStart: rlNow,
+          count: 1,
+        });
+      } else if (rlExisting.count >= rlLimit) {
+        throw new Error("Room creation rate limit reached. Try again later.");
+      } else {
+        await ctx.db.patch("rateLimits", rlExisting._id, {
+          count: rlExisting.count + 1,
+        });
+      }
     }
 
     const ALLOWED_STORAGE_MIME = new Set([
@@ -162,20 +220,34 @@ export const createRoom = mutation({
       throw new Error("A room image is required (imageStorageId or imageUrl).");
     }
 
-    const identity = await ctx.auth.getUserIdentity();
     const baseSlug = slugify(args.slug?.trim() || title);
     let slug = baseSlug;
+    let uniqueFound = false;
     for (let attempt = 1; attempt <= 25; attempt += 1) {
       const existing = await ctx.db
         .query("rooms")
         .withIndex("by_slug", (q) => q.eq("slug", slug))
         .first();
-      if (!existing) break;
+      if (!existing) {
+        uniqueFound = true;
+        break;
+      }
       slug = `${baseSlug}-${attempt + 1}`;
+    }
+    if (!uniqueFound) {
+      slug = `${baseSlug}-${Date.now().toString(36)}`;
     }
 
     const now = Date.now();
-    const budgetLimitUsd = validateBudget(args.budgetLimitUsd);
+    let budgetLimitUsd: number | undefined;
+    try {
+      budgetLimitUsd = validateBudget(args.budgetLimitUsd);
+    } catch (err) {
+      if (args.imageStorageId) {
+        await ctx.storage.delete(args.imageStorageId).catch(() => {});
+      }
+      throw err;
+    }
     const doc: {
       slug: string;
       title: string;
@@ -184,6 +256,7 @@ export const createRoom = mutation({
       isPublic: boolean;
       ownerId?: string;
       ownerName?: string;
+      guestOwnerKey?: string;
       collaboratorIds: string[];
       imageStorageId?: Id<"_storage">;
       imageUrl: string;
@@ -205,13 +278,18 @@ export const createRoom = mutation({
       createdAt: now,
       updatedAt: now,
     };
-    if (identity?.subject) doc.ownerId = identity.subject;
+    if (identity?.subject) {
+      doc.ownerId = identity.subject;
+    } else if (guestOwnerKey) {
+      doc.guestOwnerKey = guestOwnerKey.slice(0, 160);
+    }
     const ownerName = args.ownerName?.trim() || identity?.name;
     if (ownerName) doc.ownerName = ownerName.slice(0, 80);
     if (args.imageStorageId) doc.imageStorageId = args.imageStorageId;
     if (budgetLimitUsd !== undefined) doc.budgetLimitUsd = budgetLimitUsd;
 
-    return await ctx.db.insert("rooms", doc);
+    const roomId = await ctx.db.insert("rooms", doc);
+    return { roomId, slug };
   },
 });
 

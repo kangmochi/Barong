@@ -19,7 +19,7 @@ import { externalLinkProps, sanitizeExternalUrl, sanitizeImageUrl } from "@/comp
  */
 
 export type VerificationView = {
-  status: "idle" | "running" | "completed" | "failed";
+  status: "idle" | "running" | "completed" | "no_signal" | "failed";
   livePriceUsd?: number;
   inStock?: boolean;
   screenshotUrl?: string;
@@ -53,23 +53,40 @@ export function LiveProofModal({
 
   const safeUrl = sanitizeExternalUrl(product.productUrl);
   const screenshotUrl = sanitizeImageUrl(
-    verification.screenshotUrl ?? product.verifiedScreenshotUrl ?? null
+    verification.screenshotUrl ??
+      (verification.status === "idle" ? product.verifiedScreenshotUrl : null) ??
+      null
   );
   const hasLiveStock =
     verification.status === "completed"
       ? typeof verification.inStock === "boolean"
-      : verification.status !== "failed" &&
+      : verification.status === "idle" &&
         Boolean(product.verifiedAt) &&
         typeof product.inStock === "boolean";
   const inStock = hasLiveStock
     ? (verification.inStock ?? product.inStock)
     : undefined;
   const livePriceUsd =
-    verification.status === "failed" ? undefined : verification.livePriceUsd;
+    verification.status === "completed" ? verification.livePriceUsd : undefined;
+  // Never fall back to a stale product.verifiedAt when a fresh run returns
+  // `no_signal` or `failed`.
   const verifiedAt =
-    verification.status === "failed"
-      ? undefined
-      : (verification.checkedAt ?? product.verifiedAt);
+    verification.status === "completed"
+      ? verification.checkedAt
+      : verification.status === "idle"
+        ? product.verifiedAt
+        : undefined;
+
+  const headerSubtitle =
+    verification.status === "completed"
+      ? "Verified in a real cloud browser by Anchor Browser"
+      : verification.status === "no_signal"
+        ? "Screenshot captured by Anchor Browser (price and stock not detected)"
+        : verification.status === "failed"
+          ? "Anchor Browser check could not complete"
+          : verification.status === "running"
+            ? "Checking live store page in Anchor Browser…"
+            : "Cloud browser verification by Anchor Browser";
 
   return (
     <div
@@ -93,7 +110,7 @@ export function LiveProofModal({
               Live Store Proof
             </h2>
             <p className="mt-0.5 text-[11px] text-white/50">
-              Verified in a real cloud browser by Anchor Browser
+              {headerSubtitle}
             </p>
           </div>
           <button
@@ -159,6 +176,10 @@ export function LiveProofModal({
               <span className="rounded-full border border-white/15 bg-white/5 px-3 py-1 text-xs text-white/60">
                 Checking stock…
               </span>
+            ) : verification.status === "no_signal" ? (
+              <span className="rounded-full border border-[#c9a25e]/40 bg-[#c9a25e]/10 px-3 py-1 text-xs font-medium text-[#e8c98a]">
+                Screenshot captured · live price &amp; stock not detected
+              </span>
             ) : typeof inStock === "boolean" ? (
               <span
                 className={cn(
@@ -207,7 +228,9 @@ export function LiveProofModal({
                       hour: "2-digit",
                       minute: "2-digit",
                     })
-                  : "Not yet verified"}
+                  : verification.status === "no_signal"
+                    ? "Not verified (no live signal)"
+                    : "Not yet verified"}
               </dd>
             </div>
           </dl>

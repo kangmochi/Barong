@@ -95,11 +95,22 @@ async function captureAnchorScreenshot(
     );
   }
 
+const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
+const ALLOWED_SCREENSHOT_MIME = new Set(["image/png", "image/jpeg", "image/webp"]);
+
   const contentType =
-    response.headers.get("content-type")?.split(";")[0]?.trim() || "image/png";
+    response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ||
+    "image/png";
+  if (!ALLOWED_SCREENSHOT_MIME.has(contentType)) {
+    throw new AnchorBrowserError(
+      `Anchor Browser returned unexpected screenshot MIME type: ${contentType}`
+    );
+  }
   const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength < 100) {
-    throw new AnchorBrowserError("Anchor Browser returned an empty screenshot.");
+  if (bytes.byteLength < 100 || bytes.byteLength > MAX_SCREENSHOT_BYTES) {
+    throw new AnchorBrowserError(
+      `Anchor Browser returned an invalid screenshot size (${bytes.byteLength} bytes).`
+    );
   }
   return { bytes, mimeType: contentType };
 }
@@ -173,8 +184,10 @@ async function readSignalsFromScreenshot(
     const payload = (await res.json()) as {
       choices?: Array<{ message?: { content?: unknown } }>;
     };
-    const raw = extractMistralText(payload.choices?.[0]?.message?.content);
+    let raw = extractMistralText(payload.choices?.[0]?.message?.content);
     if (!raw) return {};
+    const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);
+    if (fenced) raw = fenced[1].trim();
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const out: ScreenshotSignals = {};
     if (typeof parsed.pageTitle === "string" && parsed.pageTitle.trim()) {

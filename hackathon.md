@@ -11,15 +11,15 @@ Convex features: defineSchema, defineTable, index, query, mutation, internalMuta
 Auth: WorkOS AuthKit (Soft Auth + Convex JWT identity)
 AI models: Mistral 5 Flash (`mistral-5-flash`, `reasoning_effort: "low"`) with `mistral-small-latest` fallback
 Started: 2026-12-24T13:50:00Z
-Last updated: 2026-12-25T01:45:00Z
+Last updated: 2026-12-25T04:15:00Z
 
 ## Partner evidence
 - `convex`: `convex/schema.ts`, `convex/rooms.ts`, `convex/pins.ts`, `convex/votes.ts`, `convex/actions.ts`, `convex/seed.ts`, `convex/cache.ts`, `convex/rateLimits.ts`, `convex/verifications.ts`, `src/components/convex/ConvexClientProvider.tsx`
 - `workos`: `convex/auth.config.ts`, `src/app/api/auth/token/route.ts`, `src/lib/workos/index.ts`, `src/app/callback/route.ts`, `src/app/sign-in/route.ts`, `src/middleware.ts`, `src/components/auth/AuthControls.tsx`, `src/components/convex/ConvexClientProvider.tsx`
-- `firecrawl`: `src/lib/ai/firecrawl.ts` (Firecrawl v2 `/v2/search` & `/v2/scrape` with SSRF guard, single-product URL filter, social/catalog blocklist, and 24h Convex cache), `convex/actions.ts`, `scripts/smoke-test.ts`
-- `mastra`: `src/lib/ai/mastra-agent.ts` (`@mastra/core` sourcing workflow & budget optimizer), `convex/actions.ts` (`runMastraSourcing`)
+- `firecrawl`: `src/lib/ai/firecrawl.ts` (Firecrawl v2 `/v2/search` & `/v2/scrape` with expanded SSRF guard, dot-boundary store matcher, locale-safe price parser, single-product URL filter, social/catalog blocklist, and cache-first 24h Convex cache), `convex/actions.ts`, `scripts/smoke-test.ts`
+- `mastra`: `src/lib/ai/mastra-agent.ts` (`@mastra/core` sourcing workflow & budget optimizer), `convex/actions.ts` (`runMastraSourcing` with persisted `recommendedProductUrl`), `src/components/upload/NewRoomFlow.tsx`, `src/components/studio/StudioWorkspace.tsx` ("Optimize budget")
 - `sentry`: `sentry.client.config.ts`, `sentry.server.config.ts`, `sentry.edge.config.ts`, `src/lib/sentry/init.ts`, `src/lib/sentry/trace.ts`, `src/app/global-error.tsx`, `src/components/sentry/SentryBootstrap.tsx` (verified live production alert delivery to Sentry dashboard)
-- `anchorbrowser`: `src/lib/ai/anchor-browser.ts` (`api.anchorbrowser.io/v1/tools/screenshot` 1280×900 viewport cloud screenshot + live price & stock extraction), `convex/verifications.ts`, `convex/actions.ts` (`verifyProductLive`), `src/components/studio/LiveProofModal.tsx`, `scripts/smoke-test.ts`
+- `anchorbrowser`: `src/lib/ai/anchor-browser.ts` (`api.anchorbrowser.io/v1/tools/screenshot` 1280×900 viewport cloud screenshot, MIME/size validation, live price & stock extraction), `convex/verifications.ts`, `convex/actions.ts` (`verifyProductLive` with explicit `completed`/`no_signal`/`failed` states & live `priceUsd` persistence), `src/components/studio/LiveProofModal.tsx`, `scripts/smoke-test.ts`
 
 ## Log
 
@@ -30,3 +30,9 @@ Last updated: 2026-12-25T01:45:00Z
 ### 2026-12-25 - security hardening & final polish
 - Locked `seedDemoRooms` and `resetDemoRooms` as `internalMutation` (removed public destructive mutation exposure), added server-side `upload_url` rate limiting on `generateUploadUrl`, restricted AI actions on owned rooms to owners/collaborators, made `applyScanResult` idempotent with orphan cleanup, and switched `listRoomVotes` to privacy-safe aggregated counts without exposing voter keys.
 - Switched Anchor Browser screenshot requests to `capture_full_height: false` + `scroll_all_content: false` (verified crisp 1280×900 live product viewport), required real live signals before setting `verifiedAt`, removed `'unsafe-eval'` from production CSP, blocked social/catalog noise in Firecrawl, tightened CSV formula neutralization, and rejected protocol-relative/SVG image URLs.
+
+### 2026-12-25 - deep audit P0/P1 remediation
+- Isolated shared demo rooms as strictly read-only on the server (interactive demo swaps & staging stay client-local; destructive rescans blocked on demo rooms) and locked guest-created rooms to a high-entropy `guestOwnerKey` stripped from public room queries.
+- Wired Mastra's `@mastra/core` sourcing & budget-optimization workflow (`runMastraSourcing`) directly into `NewRoomFlow` (when budget is set) and `StudioWorkspace` ("Optimize budget" button), persisting `recommendedProductUrl` into `selectedProductId` so BudgetBar matches the optimizer's `totalUsd`.
+- Honored Convex `forceRefreshToken` in `ConvexClientProvider` via WorkOS AuthKit `useAccessToken()` + `/api/auth/token?refresh=1` (`refreshSession`).
+- Added explicit `completed` / `no_signal` / `failed` Anchor Browser verification states (eliminating stale `verifiedAt` fallbacks and updating live `priceUsd`), moved Firecrawl quota charging after 24h cache lookup with expanded cache keys, fixed dot-boundary store naming, locale-safe price parsing, expanded SSRF blocks, per-actor + per-room vote rate limits, collision-safe `createRoom` slug navigation, and 1:1 synced canonical IKEA seed & preview fixtures.

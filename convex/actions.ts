@@ -66,21 +66,34 @@ function normalizeQuery(query: string): string {
 
 /**
  * Mutation/action authorization:
- * - Signed-in owned rooms (`ownerId` set): ONLY the owner or a collaborator can
- *   trigger scans, sourcing, or verification actions, even if `isPublic: true`.
- * - Demo rooms and guest scratch rooms (`ownerId === undefined`): allowed so
- *   unauthenticated visitors can try interactive sourcing (protected by
- *   server-side `rateLimits`).
+ * - Demo rooms: strictly read-only for destructive scans/sourcing so visitors
+ *   cannot wipe or alter shared demo pins/products; read-only live price
+ *   verification (Anchor Browser) is allowed under rate limits.
+ * - Signed-in owned rooms (`ownerId` set): ONLY the owner or a collaborator.
+ * - Guest-created rooms (`guestOwnerKey` set): ONLY the creator holding the
+ *   matching `guestOwnerKey`.
  */
 function assertRoomAccess(
   room: {
     isDemo: boolean;
     isPublic: boolean;
     ownerId?: string;
+    guestOwnerKey?: string;
     collaboratorIds: string[];
   },
-  subject?: string
+  subject?: string,
+  options?: {
+    destructive?: boolean;
+    allowDemoVerify?: boolean;
+    guestKey?: string;
+  }
 ): void {
+  if (room.isDemo) {
+    if (options?.allowDemoVerify && !options?.destructive) return;
+    throw new Error(
+      "Demo rooms are read-only for scans and sourcing. Upload your own room to scan with Mistral Vision."
+    );
+  }
   if (room.ownerId) {
     if (!subject) {
       throw new Error("Sign in as the room owner to run AI actions on this room.");
@@ -90,8 +103,44 @@ function assertRoomAccess(
     }
     return;
   }
-  if (room.isDemo || room.isPublic) return;
-  throw new Error("Not authorized to access this room.");
+  if (
+    room.guestOwnerKey &&
+    options?.guestKey &&
+    options.guestKey.trim() === room.guestOwnerKey
+  ) {
+    return;
+  }
+  throw new Error("Only the room creator can run AI actions on this room.");
+}
+
+async function enforceActorAndGlobalRateLimit(
+  ctx: ActionCtx,
+  subject: string | undefined,
+  guestKey: string | undefined,
+  limitAction: RateAction,
+  cost = 1
+): Promise<string> {
+  const userKey = rateLimitUserKey(subject);
+  if (!subject && guestKey && guestKey.trim().length >= 12) {
+    const actorConfig = RATE_LIMITS[limitAction];
+    const actorLimit = Math.max(2, Math.floor(actorConfig.limit / 2));
+    const actorKey = `guest_actor:${guestKey.trim()}`.slice(0, 200);
+    const actorRes = await ctx.runMutation(internal.rateLimits.consumeRateLimit, {
+      userKey: actorKey,
+      action: limitAction,
+      limit: actorLimit,
+      windowMs: actorConfig.windowMs,
+      cost,
+    });
+    if (!actorRes.allowed) {
+      const waitSeconds = Math.max(1, Math.ceil(actorRes.retryAfterMs / 1000));
+      throw new Error(
+        `Rate limit reached for ${limitAction}. Try again in ${waitSeconds}s.`
+      );
+    }
+  }
+  await enforceRateLimit(ctx, userKey, limitAction, cost);
+  return userKey;
 }
 
 async function enforceRateLimit(
@@ -211,6 +260,7 @@ export const scanRoom = action({
     roomId: v.id("rooms"),
     imageBase64: v.optional(v.string()),
     mimeType: v.optional(v.string()),
+    guestKey: v.optional(v.string()),
   },
   handler: async (
     ctx,
@@ -228,10 +278,16 @@ export const scanRoom = action({
     if (!room) throw new Error("Room not found.");
 
     const identity = await ctx.auth.getUserIdentity();
-    assertRoomAccess(room, identity?.subject);
-    const userKey = rateLimitUserKey(identity?.subject);
-
-    await enforceRateLimit(ctx, userKey, "vision_scan");
+    assertRoomAccess(room, identity?.subject, {
+      destructive: true,
+      guestKey: args.guestKey,
+    });
+    const userKey = await enforceActorAndGlobalRateLimit(
+      ctx,
+      identity?.subject,
+      args.guestKey,
+      "vision_scan"
+    );
     await ctx.runMutation(internal.rooms.setRoomScanState, {
       roomId: args.roomId,
       scanStatus: "scanning",
@@ -301,6 +357,7 @@ export const scanPoint = action({
     yPercent: v.number(),
     imageBase64: v.optional(v.string()),
     mimeType: v.optional(v.string()),
+    guestKey: v.optional(v.string()),
   },
   handler: async (
     ctx,
@@ -323,10 +380,16 @@ export const scanPoint = action({
     if (!room) throw new Error("Room not found.");
 
     const identity = await ctx.auth.getUserIdentity();
-    assertRoomAccess(room, identity?.subject);
-    const userKey = rateLimitUserKey(identity?.subject);
-
-    await enforceRateLimit(ctx, userKey, "vision_scan");
+    assertRoomAccess(room, identity?.subject, {
+      destructive: true,
+      guestKey: args.guestKey,
+    });
+    const userKey = await enforceActorAndGlobalRateLimit(
+      ctx,
+      identity?.subject,
+      args.guestKey,
+      "vision_scan"
+    );
 
     const image = await resolveRoomImage(
       ctx,
@@ -418,32 +481,17 @@ export const sourcePin = internalAction({
     const { pin } = context;
     const userKey = args.userKey?.trim()?.slice(0, 160) || "guest:global";
 
-    try {
-      await enforceRateLimit(
-        ctx,
-        userKey,
-        "firecrawl_search",
-        FIRECRAWL_CALLS_PER_PIN
-      );
-    } catch {
-      await ctx.runMutation(internal.pins.setPinStatus, {
-        pinId: args.pinId,
-        sourcingStatus: "error",
-      });
-      return {
-        pinId: args.pinId,
-        status: "error",
-        productCount: 0,
-        fromCache: false,
-      };
-    }
-
     await ctx.runMutation(internal.pins.setPinStatus, {
       pinId: args.pinId,
       sourcingStatus: "searching",
     });
 
-    const cacheKey = `source:${normalizeQuery(pin.searchQuery)}`;
+    // Include query, label, and styleNotes in cache key so dupes never leak
+    // across pins that share a generic searchQuery.
+    const cacheKey = `source:${normalizeQuery(pin.searchQuery)}|${normalizeQuery(pin.label).slice(0, 48)}|${normalizeQuery(pin.styleNotes ?? "").slice(0, 48)}`.slice(
+      0,
+      240
+    );
 
     try {
       let payload: { matches: SourcedProduct[]; dupes: DupeProduct[] } | null =
@@ -469,7 +517,28 @@ export const sourcePin = internalAction({
         }
       }
 
+      // Only consume Firecrawl quota on cache misses.
       if (!payload) {
+        try {
+          await enforceRateLimit(
+            ctx,
+            userKey,
+            "firecrawl_search",
+            FIRECRAWL_CALLS_PER_PIN
+          );
+        } catch {
+          await ctx.runMutation(internal.pins.setPinStatus, {
+            pinId: args.pinId,
+            sourcingStatus: "error",
+          });
+          return {
+            pinId: args.pinId,
+            status: "error",
+            productCount: 0,
+            fromCache: false,
+          };
+        }
+
         const matches = await sourceProductsForPin(pin.searchQuery, {
           limit: 4,
           scrapeTop: 2,
@@ -555,12 +624,13 @@ export const sourcePin = internalAction({
 export const verifyProductLive = action({
   args: {
     productId: v.id("products"),
+    guestKey: v.optional(v.string()),
   },
   handler: async (
     ctx,
     args
   ): Promise<{
-    status: "completed" | "failed";
+    status: "completed" | "no_signal" | "failed";
     verificationId: Id<"browserVerifications">;
     productId: Id<"products">;
     livePriceUsd?: number;
@@ -580,11 +650,18 @@ export const verifyProductLive = action({
     const { product, room } = context;
 
     const identity = await ctx.auth.getUserIdentity();
-    assertRoomAccess(room, identity?.subject);
-    const userKey = rateLimitUserKey(identity?.subject);
+    assertRoomAccess(room, identity?.subject, {
+      allowDemoVerify: true,
+      guestKey: args.guestKey,
+    });
 
     // Throws before any Anchor Browser credits are spent when limited.
-    await enforceRateLimit(ctx, userKey, "anchor_verify");
+    await enforceActorAndGlobalRateLimit(
+      ctx,
+      identity?.subject,
+      args.guestKey,
+      "anchor_verify"
+    );
 
     const verificationId: Id<"browserVerifications"> =
       await ctx.runMutation(internal.verifications.createBrowserVerification, {
@@ -607,11 +684,15 @@ export const verifyProductLive = action({
 
       const hasLiveSignal =
         live.livePriceUsd !== undefined || live.inStock !== undefined;
+      const runStatus: "completed" | "no_signal" = hasLiveSignal
+        ? "completed"
+        : "no_signal";
 
       await ctx.runMutation(
         internal.verifications.completeBrowserVerification,
         {
           verificationId,
+          status: runStatus,
           screenshotStorageId,
           ...(live.livePriceUsd !== undefined
             ? { livePriceUsd: live.livePriceUsd }
@@ -621,19 +702,22 @@ export const verifyProductLive = action({
         }
       );
 
-      // Only badge the product as "Verified live" when we extracted at least
-      // one real live price or stock signal from the rendered cloud screenshot.
+      // Only badge the product as "Verified live" (and update price/stock)
+      // when we extracted at least one real live price or stock signal.
       if (hasLiveSignal) {
         await ctx.runMutation(internal.pins.markProductVerified, {
           productId: args.productId,
           verifiedAt: live.checkedAt,
+          ...(live.livePriceUsd !== undefined
+            ? { livePriceUsd: live.livePriceUsd }
+            : {}),
           ...(live.inStock !== undefined ? { inStock: live.inStock } : {}),
           ...(screenshotUrl ? { verifiedScreenshotUrl: screenshotUrl } : {}),
         });
       }
 
       const response: {
-        status: "completed";
+        status: "completed" | "no_signal";
         verificationId: Id<"browserVerifications">;
         productId: Id<"products">;
         livePriceUsd?: number;
@@ -641,7 +725,7 @@ export const verifyProductLive = action({
         screenshotUrl?: string;
         verifiedAt?: number;
       } = {
-        status: "completed",
+        status: runStatus,
         verificationId,
         productId: args.productId,
       };
@@ -683,6 +767,7 @@ export const runMastraSourcing = action({
     maxPins: v.optional(v.number()),
     budgetLimitUsd: v.optional(v.number()),
     verifyLive: v.optional(v.boolean()),
+    guestKey: v.optional(v.string()),
   },
   handler: async (
     ctx,
@@ -702,8 +787,10 @@ export const runMastraSourcing = action({
     if (!room) throw new Error("Room not found.");
 
     const identity = await ctx.auth.getUserIdentity();
-    assertRoomAccess(room, identity?.subject);
-    const userKey = rateLimitUserKey(identity?.subject);
+    assertRoomAccess(room, identity?.subject, {
+      destructive: true,
+      guestKey: args.guestKey,
+    });
 
     const requestedPins = Math.floor(args.maxPins ?? 4);
     const maxPins = Math.min(
@@ -713,15 +800,26 @@ export const runMastraSourcing = action({
 
     // Charge for the whole workflow up front: 1 vision scan, and Firecrawl
     // calls for every pin (sourcing + dupes + deep scrapes).
-    await enforceRateLimit(ctx, userKey, "vision_scan");
-    await enforceRateLimit(
+    await enforceActorAndGlobalRateLimit(
       ctx,
-      userKey,
+      identity?.subject,
+      args.guestKey,
+      "vision_scan"
+    );
+    await enforceActorAndGlobalRateLimit(
+      ctx,
+      identity?.subject,
+      args.guestKey,
       "firecrawl_search",
       maxPins * FIRECRAWL_CALLS_PER_PIN
     );
     if (args.verifyLive) {
-      await enforceRateLimit(ctx, userKey, "anchor_verify");
+      await enforceActorAndGlobalRateLimit(
+        ctx,
+        identity?.subject,
+        args.guestKey,
+        "anchor_verify"
+      );
     }
 
     await ctx.runMutation(internal.rooms.setRoomScanState, {
@@ -796,6 +894,9 @@ export const runMastraSourcing = action({
         } = await ctx.runMutation(internal.pins.storeSourcedProducts, {
           pinId,
           roomId: args.roomId,
+          ...(pin.recommended?.productUrl
+            ? { recommendedProductUrl: pin.recommended.productUrl }
+            : {}),
           products,
         });
         for (const entry of stored.saved) {
@@ -833,6 +934,7 @@ export const runMastraSourcing = action({
             internal.verifications.completeBrowserVerification,
             {
               verificationId,
+              status: hasLiveSignal ? "completed" : "no_signal",
               screenshotStorageId,
               ...(verified.livePriceUsd !== undefined
                 ? { livePriceUsd: verified.livePriceUsd }
@@ -847,6 +949,9 @@ export const runMastraSourcing = action({
             await ctx.runMutation(internal.pins.markProductVerified, {
               productId,
               verifiedAt: verified.checkedAt,
+              ...(verified.livePriceUsd !== undefined
+                ? { livePriceUsd: verified.livePriceUsd }
+                : {}),
               ...(verified.inStock !== undefined
                 ? { inStock: verified.inStock }
                 : {}),
@@ -900,6 +1005,7 @@ export const runMastraSourcing = action({
 export const sourceAlternativesForPin = action({
   args: {
     pinId: v.id("pins"),
+    guestKey: v.optional(v.string()),
   },
   handler: async (
     ctx,
@@ -916,7 +1022,10 @@ export const sourceAlternativesForPin = action({
     if (!context) throw new Error("Pin not found.");
 
     const identity = await ctx.auth.getUserIdentity();
-    assertRoomAccess(context.room, identity?.subject);
+    assertRoomAccess(context.room, identity?.subject, {
+      destructive: true,
+      guestKey: args.guestKey,
+    });
     const userKey = rateLimitUserKey(identity?.subject);
 
     return await ctx.runAction(internal.actions.sourcePin, {

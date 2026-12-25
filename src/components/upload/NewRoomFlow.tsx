@@ -9,6 +9,7 @@ import { useBarongMutations } from "@/components/convex/hooks";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { cn } from "@/components/ui/cn";
 import { UploadDropzone } from "@/components/upload/UploadDropzone";
+import { getOrCreateGuestKey } from "@/lib/guest-key";
 import { traceBarong, captureBarongError } from "@/lib/sentry/trace";
 import {
   SUPPORTED_CURRENCIES,
@@ -91,29 +92,39 @@ export function NewRoomFlow() {
           storageId: string;
         };
         // 2. Create the room document. The backend resolves the storage ID to
-        // a served imageUrl. We pass a collision-proof slug so we can navigate
-        // straight to the new room (createRoom returns only the room Id).
-        const slug = generateRoomSlug(title.trim());
-        const roomId = await mutations.createRoom({
+        // a served imageUrl and returns `{ roomId, slug }` after collision
+        // handling, so navigation always targets the exact created room.
+        const guestKey = getOrCreateGuestKey();
+        const requestedSlug = generateRoomSlug(title.trim());
+        const { roomId, slug: createdSlug } = await mutations.createRoom({
           title: title.trim(),
-          slug,
+          slug: requestedSlug,
           mode,
           imageStorageId: storageId as Id<"_storage">,
+          guestOwnerKey: guestKey,
           currency,
           budgetLimitUsd,
         });
 
-        // 3. For sourcing rooms, immediately kick off Mistral 5 Flash + Firecrawl
-        // scanning in the background so pins stream in live as soon as the studio opens.
+        // 3. For sourcing rooms, kick off the Mastra budget-optimization
+        // workflow when a budget is set, or progressive Mistral + Firecrawl
+        // scanning when no budget constraint is specified.
         if (mode === "sourcing" && roomId) {
-          void mutations
-            .scanRoom({ roomId })
-            .catch((scanErr: unknown) =>
-              captureBarongError(scanErr, { flow: "auto-scan", roomId })
-            );
+          const trigger =
+            budgetLimitUsd !== undefined
+              ? mutations.runMastraSourcing({
+                  roomId,
+                  budgetLimitUsd,
+                  maxPins: 4,
+                  guestKey,
+                })
+              : mutations.scanRoom({ roomId, guestKey });
+          void trigger.catch((scanErr: unknown) =>
+            captureBarongError(scanErr, { flow: "auto-scan", roomId })
+          );
         }
 
-        router.push(`/studio/${slug}`);
+        router.push(`/studio/${createdSlug}`);
       });
     } catch (err) {
       captureBarongError(err, { flow: "create-room" });
@@ -242,6 +253,12 @@ export function NewRoomFlow() {
             </div>
           </div>
         </div>
+        {mode === "sourcing" ? (
+          <p className="text-xs text-white/45">
+            Set an optional budget to run the Mastra workflow and automatically
+            pick affordable alternatives that fit your total.
+          </p>
+        ) : null}
 
         {error ? (
           <EmptyState tone="error" title="Could not create room" description={error} />

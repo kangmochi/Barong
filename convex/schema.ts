@@ -15,6 +15,7 @@ export default defineSchema({
     isPublic: v.boolean(),
     ownerId: v.optional(v.string()), // WorkOS user ID (undefined for guest/demo)
     ownerName: v.optional(v.string()),
+    guestOwnerKey: v.optional(v.string()), // Per-browser owner token for guest-created rooms
     collaboratorIds: v.array(v.string()),
     imageStorageId: v.optional(v.id("_storage")),
     imageUrl: v.string(),
@@ -100,6 +101,7 @@ export default defineSchema({
       v.literal("queued"),
       v.literal("running"),
       v.literal("completed"),
+      v.literal("no_signal"),
       v.literal("failed")
     ),
     livePriceUsd: v.optional(v.number()),
@@ -142,7 +144,8 @@ export default defineSchema({
       v.literal("firecrawl_search"),
       v.literal("anchor_verify"),
       v.literal("upload_url"),
-      v.literal("vote")
+      v.literal("vote"),
+      v.literal("pin_write")
     ),
     windowStart: v.number(),
     count: v.number(),

@@ -1,6 +1,10 @@
 "use client";
 
-import { AuthKitProvider, useAuth } from "@workos-inc/authkit-nextjs/components";
+import {
+  AuthKitProvider,
+  useAccessToken,
+  useAuth,
+} from "@workos-inc/authkit-nextjs/components";
 import { ConvexProviderWithAuth, ConvexReactClient } from "convex/react";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 
@@ -8,7 +12,8 @@ import { useCallback, useMemo, useState, type ReactNode } from "react";
  * Root client providers:
  * - WorkOS AuthKit soft-auth provider (guests browse demo rooms freely).
  * - ConvexProviderWithAuth forwarding the WorkOS JWT to Convex when signed in,
- *   while degrading cleanly to unauthenticated guest mode when signed out.
+ *   honoring Convex's `forceRefreshToken` contract via AuthKit's `useAccessToken`
+ *   and `/api/auth/token?refresh=1`, while degrading cleanly for guests.
  */
 
 const convexUrl = process.env.NEXT_PUBLIC_CONVEX_URL;
@@ -16,13 +21,24 @@ const PREVIEW_PLACEHOLDER_URL = "https://preview-mode.convex.cloud";
 
 function useWorkosConvexAuth() {
   const { user, loading } = useAuth();
+  const { refresh, getAccessToken } = useAccessToken();
 
   const fetchAccessToken = useCallback(
-    async ({ forceRefreshToken: _force }: { forceRefreshToken: boolean }) => {
-      void _force;
+    async ({ forceRefreshToken }: { forceRefreshToken: boolean }) => {
       if (!user) return null;
       try {
-        const res = await fetch("/api/auth/token", { cache: "no-store" });
+        const sdkToken = forceRefreshToken
+          ? await refresh()
+          : await getAccessToken();
+        if (sdkToken) return sdkToken;
+      } catch {
+        // Fall through to the server-side AuthKit token route.
+      }
+      try {
+        const endpoint = forceRefreshToken
+          ? "/api/auth/token?refresh=1"
+          : "/api/auth/token";
+        const res = await fetch(endpoint, { cache: "no-store" });
         if (!res.ok) return null;
         const data = (await res.json()) as { token?: string | null };
         return data.token ?? null;
@@ -30,7 +46,7 @@ function useWorkosConvexAuth() {
         return null;
       }
     },
-    [user]
+    [user, refresh, getAccessToken]
   );
 
   return useMemo(

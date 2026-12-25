@@ -61,15 +61,15 @@ function savings(matchPrice: number, dupePrice: number): number {
 }
 
 const BALE_BALI_MATCH_PRICES = {
-  lamp: 329,
-  daybed: 1499,
-  table: 649,
+  lamp: 99.99,
+  daybed: 1799,
+  table: 299,
 };
 
 const JOGLO_MATCH_PRICES = {
-  pendant: 289,
+  pendant: 99.99,
   sofa: 1799,
-  table: 899,
+  table: 299,
 };
 
 const DEMO_ROOMS: SeedRoom[] = [
@@ -147,7 +147,7 @@ const DEMO_ROOMS: SeedRoom[] = [
           {
             kind: "match",
             tier: "designer",
-            title: "STOCKHOLM Sofa with Warm Sand Linen Upholstery",
+            title: "STOCKHOLM Sofa, Seglora Natural Leather",
             storeName: "IKEA",
             productUrl:
               "https://www.ikea.com/us/en/p/stockholm-sofa-seglora-natural-20245049/",
@@ -159,10 +159,10 @@ const DEMO_ROOMS: SeedRoom[] = [
           {
             kind: "dupe",
             tier: "balanced",
-            title: "UPPLAND Sofa, Blekinge White Linen Blend",
+            title: "UPPLAND Sofa, Blekinge White",
             storeName: "IKEA",
             productUrl:
-              "https://www.ikea.com/us/en/p/uppland-sofa-blekinge-white-s59384116/",
+              "https://www.ikea.com/us/en/p/uppland-sofa-blekinge-white-s19384116/",
             imageUrl: IMG.sofaLinen,
             priceUsd: 849,
             inStock: true,
@@ -306,7 +306,7 @@ const DEMO_ROOMS: SeedRoom[] = [
           {
             kind: "match",
             tier: "designer",
-            title: "STOCKHOLM Sofa, Natural Sand",
+            title: "STOCKHOLM Sofa, Seglora Natural Leather",
             storeName: "IKEA",
             productUrl:
               "https://www.ikea.com/us/en/p/stockholm-sofa-seglora-natural-20245049/",
@@ -318,14 +318,14 @@ const DEMO_ROOMS: SeedRoom[] = [
           {
             kind: "dupe",
             tier: "balanced",
-            title: "KIVIK 3-Seat Sofa, Tibbleby Beige",
+            title: "KIVIK 2-Seat Sofa, Tibbleby Beige-Gray",
             storeName: "IKEA",
             productUrl:
               "https://www.ikea.com/us/en/p/kivik-sofa-tibbleby-beige-gray-s09440599/",
             imageUrl: IMG.interiorSofa,
             priceUsd: 799,
             inStock: true,
-            dimensions: '89"L x 37"W x 32"H',
+            dimensions: '74"L x 37"W x 32"H',
             savingsPercent: savings(JOGLO_MATCH_PRICES.sofa, 799),
           },
           {
@@ -334,7 +334,7 @@ const DEMO_ROOMS: SeedRoom[] = [
             title: "UPPLAND Sofa, Blekinge White",
             storeName: "IKEA",
             productUrl:
-              "https://www.ikea.com/us/en/p/uppland-sofa-blekinge-white-s59384116/",
+              "https://www.ikea.com/us/en/p/uppland-sofa-blekinge-white-s19384116/",
             imageUrl: IMG.sofaRattan,
             priceUsd: 849,
             inStock: true,

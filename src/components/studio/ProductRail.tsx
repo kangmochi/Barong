@@ -19,6 +19,7 @@ export function ProductRail({
   pin,
   currency,
   isLive,
+  isDemo = false,
   selectedProductId,
   verifyingProductId,
   votedProductIds,
@@ -32,6 +33,7 @@ export function ProductRail({
   pin: PinWithProducts | null;
   currency: CurrencyCode;
   isLive: boolean;
+  isDemo?: boolean;
   selectedProductId: Id<"products"> | null;
   verifyingProductId: Id<"products"> | null;
   votedProductIds: ReadonlySet<string>;
@@ -117,7 +119,7 @@ export function ProductRail({
               onSelect={onSelectProduct}
               onVerify={onVerify}
               onVote={onVote}
-              onFindDupe={() => onFindDupe(pin)}
+              onFindDupe={isDemo ? undefined : () => onFindDupe(pin)}
             />
           ))}
         </div>
@@ -128,8 +130,11 @@ export function ProductRail({
         pin={pin}
         currency={currency}
         currentProductId={selectedProductId ?? pin.selectedProductId}
+        verifyingProductId={verifyingProductId}
         actionsDisabled={actionsDisabled}
+        sourcingDisabled={isDemo}
         onSwap={onSwapDupe}
+        onVerify={onVerify}
         onFindDupes={onFindDupe}
       />
     </div>

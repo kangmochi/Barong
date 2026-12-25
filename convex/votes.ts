@@ -31,43 +31,52 @@ export const toggleVote = mutation({
       throw new Error("Not authorized to vote on this room.");
     }
 
-    const voterKey = (identity?.subject ?? args.voterKey?.trim() ?? "").slice(
-      0,
-      160
-    );
-    if (voterKey.length < 2) {
-      throw new Error("A voterKey or signed-in user is required to vote.");
-    }
-
-    // Server-side rate limit against vote stuffing (derived from auth subject or guest bucket)
-    const rlUserKey = (identity?.subject ?? "guest:global").slice(0, 200);
-    const now = Date.now();
-    const rlLimit = identity ? 120 : 60;
-    const rlWindowMs = 60 * 60 * 1000;
-    const rlRow = await ctx.db
-      .query("rateLimits")
-      .withIndex("by_user_action", (q) =>
-        q.eq("userKey", rlUserKey).eq("action", "vote")
-      )
-      .first();
-    if (!rlRow) {
-      await ctx.db.insert("rateLimits", {
-        userKey: rlUserKey,
-        action: "vote",
-        windowStart: now,
-        count: 1,
-      });
-    } else if (now - rlRow.windowStart >= rlWindowMs) {
-      await ctx.db.patch("rateLimits", rlRow._id, { windowStart: now, count: 1 });
-    } else if (rlRow.count >= rlLimit) {
-      throw new Error("Voting rate limit reached. Please try again later.");
-    } else {
-      await ctx.db.patch("rateLimits", rlRow._id, { count: rlRow.count + 1 });
+    const voterKey = identity?.subject
+      ? identity.subject.slice(0, 160)
+      : (args.voterKey?.trim() ?? "").slice(0, 128);
+    if (!identity && !/^[a-zA-Z0-9_-]{12,128}$/.test(voterKey)) {
+      throw new Error(
+        "A valid guest session key or WorkOS sign-in is required to vote."
+      );
     }
 
     const product = await ctx.db.get("products", args.productId);
     if (!product || product.roomId !== args.roomId) {
       throw new Error("Product does not belong to this room.");
+    }
+
+    // Server-side rate limit against vote stuffing (checked AFTER validating product).
+    // Signed-in users get a personal bucket; guests are bounded both per-actor
+    // AND per-room so one abusive actor cannot exhaust voting for other rooms.
+    const now = Date.now();
+    const rlWindowMs = 60 * 60 * 1000;
+    const buckets: Array<{ key: string; limit: number }> = identity
+      ? [{ key: identity.subject.slice(0, 200), limit: 120 }]
+      : [
+          { key: `guest_actor:${voterKey}`.slice(0, 200), limit: 30 },
+          { key: `guest_room:${String(args.roomId)}`.slice(0, 200), limit: 120 },
+        ];
+    for (const bucket of buckets) {
+      const rlRow = await ctx.db
+        .query("rateLimits")
+        .withIndex("by_user_action", (q) =>
+          q.eq("userKey", bucket.key).eq("action", "vote")
+        )
+        .first();
+      if (!rlRow) {
+        await ctx.db.insert("rateLimits", {
+          userKey: bucket.key,
+          action: "vote",
+          windowStart: now,
+          count: 1,
+        });
+      } else if (now - rlRow.windowStart >= rlWindowMs) {
+        await ctx.db.patch("rateLimits", rlRow._id, { windowStart: now, count: 1 });
+      } else if (rlRow.count >= bucket.limit) {
+        throw new Error("Voting rate limit reached. Please try again later.");
+      } else {
+        await ctx.db.patch("rateLimits", rlRow._id, { count: rlRow.count + 1 });
+      }
     }
 
     const existing = await ctx.db
@@ -82,10 +91,8 @@ export const toggleVote = mutation({
       return { voted: false };
     }
 
-    const voterName = (identity?.name ?? args.voterName?.trim() ?? "").slice(
-      0,
-      60
-    );
+    // Never trust client-supplied voterName for unauthenticated guests.
+    const voterName = (identity?.name ?? "").trim().slice(0, 60);
     const doc: {
       roomId: typeof args.roomId;
       productId: typeof args.productId;
@@ -135,7 +142,7 @@ export const listRoomVotes = query({
     const votes = await ctx.db
       .query("votes")
       .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
-      .take(500);
+      .collect();
 
     const counts: Record<string, number> = {};
     const mine = new Set<string>();

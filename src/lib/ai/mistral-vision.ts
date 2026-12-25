@@ -13,6 +13,8 @@ import {
 
 const MISTRAL_CHAT_URL = "https://api.mistral.ai/v1/chat/completions";
 const DEFAULT_VISION_MODEL = "mistral-5-flash";
+const MISTRAL_TIMEOUT_MS = 45_000;
+const MAX_BASE64_CHARS = 15 * 1024 * 1024;
 
 const ALLOWED_MIME_TYPES = new Set([
   "image/jpeg",
@@ -99,6 +101,9 @@ function normalizeImageInput(imageBase64: string, mimeType: string): NormalizedI
   base64 = base64.replace(/\s+/g, "");
   if (base64.length < 32) {
     throw new MistralVisionError("Room image payload is empty or too small.");
+  }
+  if (base64.length > MAX_BASE64_CHARS) {
+    throw new MistralVisionError("Room image payload exceeds 10 MB limit.");
   }
 
   return { base64, mimeType: mime, dataUrl: `data:${mime};base64,${base64}` };
@@ -225,6 +230,8 @@ async function requestMistralVision(
   maxTokens: number
 ): Promise<{ finishReason?: string; content: unknown }> {
   const isReasoningModel = /^(mistral-5|magistral)/i.test(model);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), MISTRAL_TIMEOUT_MS);
   let response: Response;
   try {
     response = await fetch(MISTRAL_CHAT_URL, {
@@ -250,12 +257,15 @@ async function requestMistralVision(
           },
         ],
       }),
+      signal: controller.signal,
     });
   } catch (error) {
+    clearTimeout(timer);
     throw new MistralVisionError(
       `Mistral Vision request failed: ${error instanceof Error ? error.message : String(error)}`
     );
   }
+  clearTimeout(timer);
 
   if (!response.ok) {
     const body = await response.text().catch(() => "");

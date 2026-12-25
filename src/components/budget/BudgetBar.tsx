@@ -6,6 +6,8 @@ import type { ProductDoc, RoomDoc } from "@/components/convex/functions";
 import { cn } from "@/components/ui/cn";
 import {
   CURRENCY_RATES_FROM_USD,
+  CURRENCY_RATES_SOURCE,
+  CURRENCY_RATES_UPDATED_AT,
   CURRENCY_SYMBOLS,
   SUPPORTED_CURRENCIES,
   formatCurrency,
@@ -138,7 +140,7 @@ export function BudgetBar({
             type="button"
             onClick={() => onCurrencyChange(code)}
             aria-pressed={currency === code}
-            title={`${code} (${CURRENCY_SYMBOLS[code]})`}
+            title={`${code} (${CURRENCY_SYMBOLS[code]}) · ${CURRENCY_RATES_SOURCE} (${CURRENCY_RATES_UPDATED_AT})`}
             className={cn(
               "rounded-full px-2.5 py-1 text-[11px] font-semibold transition",
               currency === code

@@ -4,6 +4,7 @@ import {
   internalQuery,
   mutation,
   query,
+  type MutationCtx,
 } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 
@@ -59,9 +60,60 @@ function validateBudget(input?: number): number | undefined {
 }
 
 function stripPrivateRoomFields(room: Doc<"rooms">) {
-  const { guestOwnerKey: _secret, ...publicRoom } = room;
+  const {
+    guestOwnerKey: _secret,
+    imageStorageId: _storageId,
+    ...publicRoom
+  } = room;
   void _secret;
+  void _storageId;
   return publicRoom;
+}
+
+const GUEST_KEY_RE = /^[a-zA-Z0-9_-]{16,128}$/;
+
+async function consumeMutationRateLimit(
+  ctx: MutationCtx,
+  buckets: Array<{
+    userKey: string;
+    action: "upload_url" | "create_room";
+    limit: number;
+    windowMs: number;
+  }>,
+  errorLabel: string
+): Promise<void> {
+  const now = Date.now();
+  for (const bucket of buckets) {
+    const existing = await ctx.db
+      .query("rateLimits")
+      .withIndex("by_user_action", (q) =>
+        q.eq("userKey", bucket.userKey).eq("action", bucket.action)
+      )
+      .first();
+    if (!existing) {
+      await ctx.db.insert("rateLimits", {
+        userKey: bucket.userKey,
+        action: bucket.action,
+        windowStart: now,
+        count: 1,
+      });
+    } else if (now - existing.windowStart >= bucket.windowMs) {
+      await ctx.db.patch("rateLimits", existing._id, {
+        windowStart: now,
+        count: 1,
+      });
+    } else if (existing.count >= bucket.limit) {
+      const waitSeconds = Math.max(
+        1,
+        Math.ceil((existing.windowStart + bucket.windowMs - now) / 1000)
+      );
+      throw new Error(`${errorLabel} rate limit reached. Try again in ${waitSeconds}s.`);
+    } else {
+      await ctx.db.patch("rateLimits", existing._id, {
+        count: existing.count + 1,
+      });
+    }
+  }
 }
 
 export const listDemoRooms = query({
@@ -114,6 +166,7 @@ export const createRoom = mutation({
     slug: v.optional(v.string()),
     mode: v.union(v.literal("sourcing"), v.literal("staging")),
     imageStorageId: v.optional(v.id("_storage")),
+    uploadSessionId: v.optional(v.id("uploadSessions")),
     imageUrl: v.optional(v.string()),
     ownerName: v.optional(v.string()),
     guestOwnerKey: v.optional(v.string()),
@@ -124,56 +177,54 @@ export const createRoom = mutation({
     ctx,
     args
   ): Promise<{ roomId: Id<"rooms">; slug: string }> => {
-    const title = args.title.replace(/\s+/g, " ").trim();
-    if (title.length < 2 || title.length > 120) {
-      if (args.imageStorageId) {
-        await ctx.storage.delete(args.imageStorageId).catch(() => {});
-      }
-      throw new Error("Room title must be between 2 and 120 characters.");
-    }
-
     const identity = await ctx.auth.getUserIdentity();
     const guestOwnerKey = args.guestOwnerKey?.trim();
-    if (!identity && (!guestOwnerKey || guestOwnerKey.length < 16)) {
-      if (args.imageStorageId) {
-        await ctx.storage.delete(args.imageStorageId).catch(() => {});
-      }
+    if (!identity && (!guestOwnerKey || !GUEST_KEY_RE.test(guestOwnerKey))) {
       throw new Error(
         "A valid guest session key (or WorkOS sign-in) is required to create a room."
       );
     }
-    // Rate-limit room creation (reuses upload_url window bucket per identity/guest)
-    if (!args.imageStorageId) {
-      const rlKey = (identity?.subject ?? "guest:global").slice(0, 200);
-      const rlNow = Date.now();
-      const rlExisting = await ctx.db
-        .query("rateLimits")
-        .withIndex("by_user_action", (q) =>
-          q.eq("userKey", rlKey).eq("action", "upload_url")
-        )
-        .first();
-      const rlLimit = identity ? 40 : 20;
-      const rlWindow = 60 * 60 * 1000;
-      if (!rlExisting) {
-        await ctx.db.insert("rateLimits", {
-          userKey: rlKey,
-          action: "upload_url",
-          windowStart: rlNow,
-          count: 1,
-        });
-      } else if (rlNow - rlExisting.windowStart >= rlWindow) {
-        await ctx.db.patch("rateLimits", rlExisting._id, {
-          windowStart: rlNow,
-          count: 1,
-        });
-      } else if (rlExisting.count >= rlLimit) {
-        throw new Error("Room creation rate limit reached. Try again later.");
-      } else {
-        await ctx.db.patch("rateLimits", rlExisting._id, {
-          count: rlExisting.count + 1,
-        });
-      }
+
+    // Rate-limit ALL room creation paths (including normal storage uploads)
+    // using per-actor buckets plus a high global safety ceiling for guests.
+    const rlWindow = 60 * 60 * 1000;
+    const rlBuckets: Array<{
+      userKey: string;
+      action: "create_room";
+      limit: number;
+      windowMs: number;
+    }> = identity
+      ? [
+          {
+            userKey: identity.subject.slice(0, 200),
+            action: "create_room",
+            limit: 40,
+            windowMs: rlWindow,
+          },
+        ]
+      : [
+          {
+            userKey: `guest_actor:${guestOwnerKey}`.slice(0, 200),
+            action: "create_room",
+            limit: 15,
+            windowMs: rlWindow,
+          },
+          {
+            userKey: "guest:global_ceiling",
+            action: "create_room",
+            limit: 500,
+            windowMs: rlWindow,
+          },
+        ];
+    await consumeMutationRateLimit(ctx, rlBuckets, "Room creation");
+
+    const title = args.title.replace(/\s+/g, " ").trim();
+    if (title.length < 2 || title.length > 120) {
+      throw new Error("Room title must be between 2 and 120 characters.");
     }
+
+    const budgetLimitUsd = validateBudget(args.budgetLimitUsd);
+    const now = Date.now();
 
     const ALLOWED_STORAGE_MIME = new Set([
       "image/jpeg",
@@ -183,19 +234,67 @@ export const createRoom = mutation({
     const MAX_STORAGE_BYTES = 10 * 1024 * 1024;
 
     let imageUrl = args.imageUrl?.trim() ?? "";
+    let verifiedUploadSessionId: Id<"uploadSessions"> | undefined;
+
     if (args.imageStorageId) {
-      const meta = await ctx.db.system.get(args.imageStorageId);
-      if (!meta) {
-        throw new Error("Uploaded image not found in storage.");
+      // 1. Prove upload ownership via server-minted uploadSession ticket BEFORE
+      // ever inspecting, claiming, or cleaning up the storage object.
+      if (!args.uploadSessionId) {
+        throw new Error(
+          "An active uploadSessionId from generateUploadUrl is required."
+        );
       }
+      const uploadSession = await ctx.db.get(
+        "uploadSessions",
+        args.uploadSessionId
+      );
+      if (!uploadSession || uploadSession.consumed || uploadSession.expiresAt < now) {
+        throw new Error("Upload session is invalid or expired. Please re-upload.");
+      }
+      const ownsSession = identity
+        ? uploadSession.ownerSubject === identity.subject ||
+          Boolean(guestOwnerKey && uploadSession.guestOwnerKey === guestOwnerKey)
+        : Boolean(guestOwnerKey && uploadSession.guestOwnerKey === guestOwnerKey);
+      if (!ownsSession) {
+        throw new Error("Not authorized to claim this upload session.");
+      }
+
+      // 2. Enforce 1-to-1 storageId uniqueness: never reuse or touch a blob
+      // already attached to any room or previous upload session.
+      const existingRoomForBlob = await ctx.db
+        .query("rooms")
+        .withIndex("by_image_storage", (q) =>
+          q.eq("imageStorageId", args.imageStorageId)
+        )
+        .first();
+      const existingSessionForBlob = await ctx.db
+        .query("uploadSessions")
+        .withIndex("by_storage", (q) => q.eq("storageId", args.imageStorageId))
+        .first();
+      if (existingRoomForBlob || existingSessionForBlob) {
+        throw new Error("This uploaded image is already attached to a room.");
+      }
+
+      // 3. Verify blob exists and was uploaded after this session ticket was issued.
+      const meta = await ctx.db.system.get(args.imageStorageId);
+      if (!meta || meta._creationTime < uploadSession.createdAt - 5_000) {
+        throw new Error("Uploaded image not found for this upload session.");
+      }
+
       const ct = (meta.contentType ?? "").toLowerCase().split(";")[0].trim();
       if (!ALLOWED_STORAGE_MIME.has(ct) || meta.size > MAX_STORAGE_BYTES) {
+        // Safe to delete ONLY now: ownership, unreferenced status, and
+        // post-ticket creation timestamp have all been verified.
+        await ctx.db.patch("uploadSessions", uploadSession._id, {
+          consumed: true,
+          storageId: args.imageStorageId,
+        });
         await ctx.storage.delete(args.imageStorageId);
         throw new Error(
           "Uploaded room photo must be JPG, PNG, or WebP and at most 10 MB."
         );
       }
-      // Always use the verified Convex storage URL whenever imageStorageId is provided
+      verifiedUploadSessionId = uploadSession._id;
       imageUrl = (await ctx.storage.getUrl(args.imageStorageId)) ?? "";
     } else if (imageUrl) {
       const isAllowedLocal =
@@ -238,16 +337,6 @@ export const createRoom = mutation({
       slug = `${baseSlug}-${Date.now().toString(36)}`;
     }
 
-    const now = Date.now();
-    let budgetLimitUsd: number | undefined;
-    try {
-      budgetLimitUsd = validateBudget(args.budgetLimitUsd);
-    } catch (err) {
-      if (args.imageStorageId) {
-        await ctx.storage.delete(args.imageStorageId).catch(() => {});
-      }
-      throw err;
-    }
     const doc: {
       slug: string;
       title: string;
@@ -289,53 +378,74 @@ export const createRoom = mutation({
     if (budgetLimitUsd !== undefined) doc.budgetLimitUsd = budgetLimitUsd;
 
     const roomId = await ctx.db.insert("rooms", doc);
+    if (verifiedUploadSessionId && args.imageStorageId) {
+      await ctx.db.patch("uploadSessions", verifiedUploadSessionId, {
+        consumed: true,
+        storageId: args.imageStorageId,
+        roomId,
+      });
+    }
     return { roomId, slug };
   },
 });
 
 export const generateUploadUrl = mutation({
-  args: {},
-  handler: async (ctx) => {
+  args: {
+    guestKey: v.optional(v.string()),
+  },
+  handler: async (
+    ctx,
+    args
+  ): Promise<{ uploadUrl: string; uploadSessionId: Id<"uploadSessions"> }> => {
     const identity = await ctx.auth.getUserIdentity();
-    const userKey = (identity?.subject ?? "guest:global").slice(0, 200);
-    const now = Date.now();
-    const limit = identity ? 40 : 20;
-    const windowMs = 60 * 60 * 1000;
-
-    const existing = await ctx.db
-      .query("rateLimits")
-      .withIndex("by_user_action", (q) =>
-        q.eq("userKey", userKey).eq("action", "upload_url")
-      )
-      .first();
-
-    if (!existing) {
-      await ctx.db.insert("rateLimits", {
-        userKey,
-        action: "upload_url",
-        windowStart: now,
-        count: 1,
-      });
-    } else if (now - existing.windowStart >= windowMs) {
-      await ctx.db.patch("rateLimits", existing._id, {
-        windowStart: now,
-        count: 1,
-      });
-    } else if (existing.count >= limit) {
-      const waitSeconds = Math.max(
-        1,
-        Math.ceil((existing.windowStart + windowMs - now) / 1000)
-      );
+    const guestKey = args.guestKey?.trim();
+    if (!identity && (!guestKey || !GUEST_KEY_RE.test(guestKey))) {
       throw new Error(
-        `Upload rate limit reached. Try again in ${waitSeconds}s.`
+        "A valid guest session key (or WorkOS sign-in) is required to upload."
       );
-    } else {
-      await ctx.db.patch("rateLimits", existing._id, {
-        count: existing.count + 1,
-      });
     }
 
-    return await ctx.storage.generateUploadUrl();
+    const windowMs = 60 * 60 * 1000;
+    const buckets: Array<{
+      userKey: string;
+      action: "upload_url";
+      limit: number;
+      windowMs: number;
+    }> = identity
+      ? [
+          {
+            userKey: identity.subject.slice(0, 200),
+            action: "upload_url",
+            limit: 40,
+            windowMs,
+          },
+        ]
+      : [
+          {
+            userKey: `guest_actor:${guestKey}`.slice(0, 200),
+            action: "upload_url",
+            limit: 15,
+            windowMs,
+          },
+          {
+            userKey: "guest:global_ceiling",
+            action: "upload_url",
+            limit: 500,
+            windowMs,
+          },
+        ];
+    await consumeMutationRateLimit(ctx, buckets, "Upload");
+
+    const now = Date.now();
+    const uploadSessionId = await ctx.db.insert("uploadSessions", {
+      ...(identity?.subject ? { ownerSubject: identity.subject } : {}),
+      ...(!identity && guestKey ? { guestOwnerKey: guestKey.slice(0, 160) } : {}),
+      consumed: false,
+      createdAt: now,
+      expiresAt: now + 15 * 60 * 1000,
+    });
+    const uploadUrl = await ctx.storage.generateUploadUrl();
+    return { uploadUrl, uploadSessionId };
   },
 });
 

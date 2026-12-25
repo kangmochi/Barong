@@ -220,8 +220,11 @@ export const addManualPin = mutation({
     }
 
     const pinId = await ctx.db.insert("pins", pinDoc);
-    // Server-derived only: signed-in subject or the shared guest bucket.
-    const userKey = identity?.subject ?? "guest:global";
+    // Per-actor key derived from signed-in subject or verified room guestOwnerKey.
+    const userKey = (
+      identity?.subject ??
+      (room.guestOwnerKey ? `guest_actor:${room.guestOwnerKey}` : `room:${String(room._id)}`)
+    ).slice(0, 160);
     await ctx.scheduler.runAfter(0, internal.actions.sourcePin, {
       pinId,
       userKey,
@@ -544,10 +547,12 @@ export const storeSourcedProducts = internalMutation({
   handler: async (ctx, args): Promise<{
     productIds: Id<"products">[];
     selectedProductId: Id<"products"> | null;
+    selectedPriceUsd: number;
     saved: Array<{
       productId: Id<"products">;
       productUrl: string;
       kind: "match" | "dupe";
+      priceUsd: number;
     }>;
   }> => {
     const pin = await ctx.db.get("pins", args.pinId);
@@ -555,42 +560,66 @@ export const storeSourcedProducts = internalMutation({
       throw new Error("Pin does not belong to this room.");
     }
 
-    const existing = await ctx.db
-      .query("products")
-      .withIndex("by_pin", (q) => q.eq("pinId", args.pinId))
-      .take(100);
-    const keptSelected = existing.find(
-      (product) => product._id === pin.selectedProductId
-    );
-    for (const product of existing) {
-      if (keptSelected && product._id === keptSelected._id) continue;
-      const orphanVotes = await ctx.db
-        .query("votes")
-        .withIndex("by_product", (q) => q.eq("productId", product._id))
-        .take(200);
-      for (const ov of orphanVotes) await ctx.db.delete("votes", ov._id);
-      const orphanVerifs = await ctx.db
-        .query("browserVerifications")
-        .withIndex("by_product", (q) => q.eq("productId", product._id))
-        .take(50);
-      for (const ov of orphanVerifs) {
-        if (ov.screenshotStorageId) {
-          await ctx.storage.delete(ov.screenshotStorageId).catch(() => {});
+    const keptSelected = pin.selectedProductId
+      ? await ctx.db.get("products", pin.selectedProductId)
+      : null;
+    const keepId =
+      keptSelected && keptSelected.pinId === args.pinId
+        ? keptSelected._id
+        : undefined;
+
+    // Drain ALL prior non-kept products, votes, verifications, and screenshot blobs.
+    while (true) {
+      const batch = await ctx.db
+        .query("products")
+        .withIndex("by_pin", (q) => q.eq("pinId", args.pinId))
+        .take(100);
+      const toDelete = batch.filter((p) => p._id !== keepId);
+      if (toDelete.length === 0) break;
+      for (const product of toDelete) {
+        while (true) {
+          const orphanVotes = await ctx.db
+            .query("votes")
+            .withIndex("by_product", (q) => q.eq("productId", product._id))
+            .take(200);
+          if (orphanVotes.length === 0) break;
+          for (const ov of orphanVotes) await ctx.db.delete("votes", ov._id);
         }
-        await ctx.db.delete("browserVerifications", ov._id);
+        while (true) {
+          const orphanVerifs = await ctx.db
+            .query("browserVerifications")
+            .withIndex("by_product", (q) => q.eq("productId", product._id))
+            .take(100);
+          if (orphanVerifs.length === 0) break;
+          for (const ov of orphanVerifs) {
+            if (ov.screenshotStorageId) {
+              await ctx.storage.delete(ov.screenshotStorageId).catch(() => {});
+            }
+            await ctx.db.delete("browserVerifications", ov._id);
+          }
+        }
+        await ctx.db.delete("products", product._id);
       }
-      await ctx.db.delete("products", product._id);
     }
 
     const seenUrls = new Set<string>(
-      keptSelected ? [keptSelected.productUrl.toLowerCase()] : []
+      keepId && keptSelected ? [keptSelected.productUrl.toLowerCase()] : []
     );
     const now = Date.now();
     const saved: Array<{
       productId: Id<"products">;
       productUrl: string;
       kind: "match" | "dupe";
+      priceUsd: number;
     }> = [];
+    if (keepId && keptSelected) {
+      saved.push({
+        productId: keptSelected._id,
+        productUrl: keptSelected.productUrl,
+        kind: keptSelected.kind,
+        priceUsd: keptSelected.priceUsd,
+      });
+    }
     for (const item of args.products) {
       if (!Number.isFinite(item.priceUsd) || item.priceUsd <= 0) continue;
       if (!item.productUrl.startsWith("https://")) continue;
@@ -641,6 +670,7 @@ export const storeSourcedProducts = internalMutation({
         productId: insertedId,
         productUrl: doc.productUrl,
         kind: item.kind,
+        priceUsd: doc.priceUsd,
       });
     }
 
@@ -648,24 +678,22 @@ export const storeSourcedProducts = internalMutation({
     // Respect Mastra budget-optimizer recommendation when provided so the
     // persisted UI selection matches the workflow's optimized totalUsd.
     const recommendedEntry = args.recommendedProductUrl
-      ? (saved.find(
+      ? saved.find(
           (entry) =>
             entry.productUrl.toLowerCase() ===
             args.recommendedProductUrl!.toLowerCase()
-        ) ??
-        (keptSelected &&
-        keptSelected.productUrl.toLowerCase() ===
-          args.recommendedProductUrl.toLowerCase()
-          ? { productId: keptSelected._id }
-          : undefined))
+        )
       : undefined;
 
-    let selectedProductId: Id<"products"> | null =
-      recommendedEntry?.productId ?? keptSelected?._id ?? null;
-    if (!selectedProductId && saved.length > 0) {
-      const firstMatch = saved.find((entry) => entry.kind === "match");
-      selectedProductId = firstMatch?.productId ?? saved[0].productId;
+    let selectedEntry =
+      recommendedEntry ??
+      (keepId ? saved.find((entry) => entry.productId === keepId) : undefined);
+    if (!selectedEntry && saved.length > 0) {
+      selectedEntry = saved.find((entry) => entry.kind === "match") ?? saved[0];
     }
+
+    const selectedProductId = selectedEntry?.productId ?? null;
+    const selectedPriceUsd = selectedEntry?.priceUsd ?? 0;
 
     if (selectedProductId) {
       await ctx.db.patch("pins", args.pinId, {
@@ -674,10 +702,10 @@ export const storeSourcedProducts = internalMutation({
       });
     } else {
       await ctx.db.patch("pins", args.pinId, {
-        sourcingStatus: "ready",
+        sourcingStatus: "error",
       });
     }
-    return { productIds, selectedProductId, saved };
+    return { productIds, selectedProductId, selectedPriceUsd, saved };
   },
 });
 

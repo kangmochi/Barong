@@ -52,9 +52,16 @@ const PRIVATE_HOST_PATTERNS = [
   /^\[?::1\]?$/,
   /^\[?::ffff:/i, // IPv4-mapped IPv6 (e.g. [::ffff:127.0.0.1])
   /^\[?0*:0*:0*:0*:0*:ffff:/i,
+  /^\[?::[0-9a-f]{1,4}:[0-9a-f]{1,4}\]?$/i, // IPv4-compatible IPv6 (e.g. [::7f00:1])
+  /^\[?::\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\]?$/i, // Dotted IPv4-compatible IPv6
+  /^\[?0*:0*:0*:0*:0*:0*:[0-9a-f]{1,4}:[0-9a-f]{1,4}\]?$/i,
+  /^\[?64:ff9b:/i, // IPv6 NAT64
+  /^\[?100::/i, // IPv6 discard prefix
+  /^\[?2001:db8:/i, // IPv6 documentation prefix
   /^\[?fc[0-9a-f]{2}:/i, // IPv6 unique local
   /^\[?fd[0-9a-f]{2}:/i,
   /^\[?fe[89ab][0-9a-f]:/i, // IPv6 link-local
+  /^\[?ff[0-9a-f]{2}:/i, // IPv6 multicast (e.g. [ff02::1])
   /^metadata\.google\.internal$/i,
 ];
 
@@ -80,11 +87,15 @@ export interface SourcedProductOptions {
   maxPriceUsd?: number;
   /** Also run an open-web search (no store domain restriction) (default false). */
   includeOpenWeb?: boolean;
+  /** Optional hook invoked once per actual Firecrawl HTTP API call made. */
+  onApiCall?: () => void;
 }
 
 export interface CheaperDupeOptions {
   limit?: number;
   maxResults?: number;
+  /** Optional hook invoked once per actual Firecrawl HTTP API call made. */
+  onApiCall?: () => void;
 }
 
 export interface DupeProduct extends SourcedProduct {
@@ -193,14 +204,18 @@ function getFirecrawlApiKey(): string {
   return key;
 }
 
-async function firecrawlPost<T>(path: string, body: unknown): Promise<T> {
+async function firecrawlPost<T>(
+  path: string,
+  body: unknown,
+  onApiCall?: () => void
+): Promise<T> {
   const apiKey = getFirecrawlApiKey();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
-  let response: Response;
   try {
-    response = await fetch(`${FIRECRAWL_BASE_URL}${path}`, {
+    onApiCall?.();
+    const response = await fetch(`${FIRECRAWL_BASE_URL}${path}`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -209,26 +224,27 @@ async function firecrawlPost<T>(path: string, body: unknown): Promise<T> {
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+
+    const text = await response.text();
+    if (!response.ok) {
+      throw new FirecrawlError(
+        `Firecrawl ${path} HTTP ${response.status}: ${text.slice(0, 240)}`,
+        response.status
+      );
+    }
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new FirecrawlError(
+        `Firecrawl ${path} returned non-JSON response: ${text.slice(0, 160)}`
+      );
+    }
   } catch (error) {
-    clearTimeout(timer);
+    if (error instanceof FirecrawlError) throw error;
     const reason = error instanceof Error ? error.message : String(error);
     throw new FirecrawlError(`Firecrawl request failed (${path}): ${reason}`);
-  }
-  clearTimeout(timer);
-
-  const text = await response.text();
-  if (!response.ok) {
-    throw new FirecrawlError(
-      `Firecrawl ${path} HTTP ${response.status}: ${text.slice(0, 240)}`,
-      response.status
-    );
-  }
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new FirecrawlError(
-      `Firecrawl ${path} returned non-JSON response: ${text.slice(0, 160)}`
-    );
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -293,9 +309,16 @@ export function parsePriceValue(value: unknown): number | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (!trimmed) return undefined;
-  // Reject non-USD high-denomination currency strings (e.g. IDR Rp, JPY, KRW)
-  // so they are never misparsed as small USD amounts.
-  if (/\b(Rp|IDR|JPY|KRW|VND)\b|¥|₩/i.test(trimmed)) return undefined;
+  // Strictly reject ANY non-USD currency code or symbol (with or without
+  // whitespace, e.g. "IDR2.500", "JPY15000", "€1.299,00", "£1,299.00",
+  // "Rp 1.299.000") so foreign-currency amounts are never saved as USD.
+  if (
+    /(?:^|[^a-z])(rp|idr|jpy|krw|vnd|eur|gbp|aud|cad|sgd|nzd|hkd|cny|rmb|inr|thb|myr|php|mxn|brl|chf)(?=$|[^a-z])|[€£¥₩₹฿₫]/i.test(
+      trimmed
+    )
+  ) {
+    return undefined;
+  }
 
   const numToken = /(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)/.exec(
     trimmed
@@ -485,7 +508,7 @@ function buildProduct(
 
   let safeUrl: string;
   try {
-    safeUrl = assertSafePublicUrl(rawUrl).toString();
+    safeUrl = assertSafePublicUrl(rawUrl, { requireHttps: true }).toString();
   } catch {
     return null;
   }
@@ -526,7 +549,7 @@ function buildProduct(
   );
   if (rawImage) {
     try {
-      const parsedImage = assertSafePublicUrl(rawImage);
+      const parsedImage = assertSafePublicUrl(rawImage, { requireHttps: true });
       imageUrl = parsedImage.toString();
     } catch {
       imageUrl = undefined;
@@ -570,6 +593,7 @@ export async function firecrawlSearch(params: {
   limit?: number;
   includeDomains?: string[];
   scrapeMarkdown?: boolean;
+  onApiCall?: () => void;
 }): Promise<FirecrawlWebResult[]> {
   const query = params.query.replace(/\s+/g, " ").trim();
   if (query.length < 2) {
@@ -595,7 +619,8 @@ export async function firecrawlSearch(params: {
 
   const response = await firecrawlPost<FirecrawlSearchApiResponse>(
     "/v2/search",
-    body
+    body,
+    params.onApiCall
   );
   if (response.success === false) {
     throw new FirecrawlError(
@@ -611,20 +636,27 @@ export async function firecrawlSearch(params: {
  */
 export async function scrapeProductPage(
   productUrl: string,
-  tierHint?: ProductTier
+  tierHint?: ProductTier,
+  onApiCall?: () => void
 ): Promise<SourcedProduct | null> {
-  const safeUrl = assertSafePublicUrl(productUrl).toString();
-  const response = await firecrawlPost<FirecrawlScrapeApiResponse>("/v2/scrape", {
-    url: safeUrl,
-    formats: [
-      "markdown",
-      { type: "json", schema: PRODUCT_JSON_SCHEMA, prompt: PRODUCT_JSON_PROMPT },
-    ],
-    onlyMainContent: true,
-    waitFor: 1000,
-    timeout: 45_000,
-    maxAge: 86_400_000,
-  });
+  const safeUrl = assertSafePublicUrl(productUrl, {
+    requireHttps: true,
+  }).toString();
+  const response = await firecrawlPost<FirecrawlScrapeApiResponse>(
+    "/v2/scrape",
+    {
+      url: safeUrl,
+      formats: [
+        "markdown",
+        { type: "json", schema: PRODUCT_JSON_SCHEMA, prompt: PRODUCT_JSON_PROMPT },
+      ],
+      onlyMainContent: true,
+      waitFor: 1000,
+      timeout: 45_000,
+      maxAge: 86_400_000,
+    },
+    onApiCall
+  );
   if (response.success === false || !response.data) {
     return null;
   }
@@ -679,6 +711,7 @@ export async function sourceProductsForPin(
     query: `${query} buy online`,
     limit,
     includeDomains: [...TRUSTED_STORE_DOMAINS],
+    onApiCall: options.onApiCall,
   });
 
   const products: SourcedProduct[] = [];
@@ -698,7 +731,11 @@ export async function sourceProductsForPin(
     const url = pending.url ?? pending.metadata?.sourceURL ?? pending.metadata?.url;
     if (!url) continue;
     try {
-      const scraped = await scrapeProductPage(url, options.tierHint);
+      const scraped = await scrapeProductPage(
+        url,
+        options.tierHint,
+        options.onApiCall
+      );
       if (scraped) products.push(scraped);
     } catch {
       // A single failed deep scrape must not fail the whole pin.
@@ -710,6 +747,7 @@ export async function sourceProductsForPin(
       const openResults = await firecrawlSearch({
         query: `${query} furniture`,
         limit,
+        onApiCall: options.onApiCall,
       });
       for (const result of openResults) {
         const product = buildProduct(result, { tierHint: options.tierHint });
@@ -752,7 +790,11 @@ export async function findCheaperDupes(
   const stylePart = styleNotes?.trim() ? ` ${styleNotes.trim().slice(0, 80)}` : "";
   const query = `${cleanLabel}${stylePart} cheaper alternative affordable`;
 
-  const results = await firecrawlSearch({ query, limit });
+  const results = await firecrawlSearch({
+    query,
+    limit,
+    onApiCall: options.onApiCall,
+  });
   const dupes: DupeProduct[] = [];
 
   for (const result of results) {

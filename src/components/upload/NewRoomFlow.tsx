@@ -78,8 +78,11 @@ export function NewRoomFlow() {
     setSubmitting(true);
     try {
       await traceBarong("barong.upload", "create-room", async () => {
-        // 1. Get a Convex storage upload URL and push the file.
-        const uploadUrl = await mutations.generateUploadUrl({});
+        // 1. Mint a server-owned upload session ticket + storage upload URL.
+        const guestKey = getOrCreateGuestKey();
+        const { uploadUrl, uploadSessionId } = await mutations.generateUploadUrl({
+          guestKey,
+        });
         const uploadResponse = await fetch(uploadUrl, {
           method: "POST",
           headers: { "Content-Type": file.type },
@@ -91,16 +94,15 @@ export function NewRoomFlow() {
         const { storageId } = (await uploadResponse.json()) as {
           storageId: string;
         };
-        // 2. Create the room document. The backend resolves the storage ID to
-        // a served imageUrl and returns `{ roomId, slug }` after collision
-        // handling, so navigation always targets the exact created room.
-        const guestKey = getOrCreateGuestKey();
+        // 2. Create the room document bound to our uploadSessionId. The backend
+        // resolves the storage ID to a served imageUrl and returns `{ roomId, slug }`.
         const requestedSlug = generateRoomSlug(title.trim());
         const { roomId, slug: createdSlug } = await mutations.createRoom({
           title: title.trim(),
           slug: requestedSlug,
           mode,
           imageStorageId: storageId as Id<"_storage">,
+          uploadSessionId,
           guestOwnerKey: guestKey,
           currency,
           budgetLimitUsd,

@@ -34,7 +34,8 @@ export default defineSchema({
   })
     .index("by_slug", ["slug"])
     .index("by_owner", ["ownerId"])
-    .index("by_demo", ["isDemo"]),
+    .index("by_demo", ["isDemo"])
+    .index("by_image_storage", ["imageStorageId"]),
 
   // 2. Furniture Pins detected by Mistral Vision or placed by user in Virtual Staging
   pins: defineTable({
@@ -144,10 +145,22 @@ export default defineSchema({
       v.literal("firecrawl_search"),
       v.literal("anchor_verify"),
       v.literal("upload_url"),
+      v.literal("create_room"),
       v.literal("vote"),
       v.literal("pin_write")
     ),
     windowStart: v.number(),
     count: v.number(),
   }).index("by_user_action", ["userKey", "action"]),
+
+  // 8. Server-minted Upload Ownership Sessions (prevents unowned storage deletion & reuse)
+  uploadSessions: defineTable({
+    ownerSubject: v.optional(v.string()),
+    guestOwnerKey: v.optional(v.string()),
+    consumed: v.boolean(),
+    storageId: v.optional(v.id("_storage")),
+    roomId: v.optional(v.id("rooms")),
+    expiresAt: v.number(),
+    createdAt: v.number(),
+  }).index("by_storage", ["storageId"]),
 });

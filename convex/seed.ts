@@ -543,33 +543,45 @@ export const resetDemoRooms = internalMutation({
         .withIndex("by_slug", (q) => q.eq("slug", spec.slug))
         .first();
       if (existing) {
-        const oldPins = await ctx.db
-          .query("pins")
-          .withIndex("by_room", (q) => q.eq("roomId", existing._id))
-          .take(100);
-        for (const p of oldPins) await ctx.db.delete("pins", p._id);
+        while (true) {
+          const oldPins = await ctx.db
+            .query("pins")
+            .withIndex("by_room", (q) => q.eq("roomId", existing._id))
+            .take(200);
+          if (oldPins.length === 0) break;
+          for (const p of oldPins) await ctx.db.delete("pins", p._id);
+        }
 
-        const oldProducts = await ctx.db
-          .query("products")
-          .withIndex("by_room", (q) => q.eq("roomId", existing._id))
-          .take(250);
-        for (const prod of oldProducts) await ctx.db.delete("products", prod._id);
+        while (true) {
+          const oldProducts = await ctx.db
+            .query("products")
+            .withIndex("by_room", (q) => q.eq("roomId", existing._id))
+            .take(200);
+          if (oldProducts.length === 0) break;
+          for (const prod of oldProducts) await ctx.db.delete("products", prod._id);
+        }
 
-        const oldVotes = await ctx.db
-          .query("votes")
-          .withIndex("by_room", (q) => q.eq("roomId", existing._id))
-          .take(250);
-        for (const vote of oldVotes) await ctx.db.delete("votes", vote._id);
+        while (true) {
+          const oldVotes = await ctx.db
+            .query("votes")
+            .withIndex("by_room", (q) => q.eq("roomId", existing._id))
+            .take(200);
+          if (oldVotes.length === 0) break;
+          for (const vote of oldVotes) await ctx.db.delete("votes", vote._id);
+        }
 
-        const oldVerifications = await ctx.db
-          .query("browserVerifications")
-          .withIndex("by_room", (q) => q.eq("roomId", existing._id))
-          .take(250);
-        for (const ver of oldVerifications) {
-          if (ver.screenshotStorageId) {
-            await ctx.storage.delete(ver.screenshotStorageId).catch(() => {});
+        while (true) {
+          const oldVerifications = await ctx.db
+            .query("browserVerifications")
+            .withIndex("by_room", (q) => q.eq("roomId", existing._id))
+            .take(200);
+          if (oldVerifications.length === 0) break;
+          for (const ver of oldVerifications) {
+            if (ver.screenshotStorageId) {
+              await ctx.storage.delete(ver.screenshotStorageId).catch(() => {});
+            }
+            await ctx.db.delete("browserVerifications", ver._id);
           }
-          await ctx.db.delete("browserVerifications", ver._id);
         }
 
         await ctx.db.delete("rooms", existing._id);

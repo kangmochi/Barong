@@ -10,6 +10,20 @@ import type { PinWithProducts, ProductDoc, RoomDetail, RoomDoc } from "./functio
 
 const CREATED = 1735689600000;
 
+const UNSPLASH = (id: string, width = 900) =>
+  `https://images.unsplash.com/photo-${id}?auto=format&fit=crop&w=${width}&q=80`;
+
+const IMG = {
+  pendant: UNSPLASH("1513506003901-1e6a229e2d15"),
+  lampWarm: UNSPLASH("1549497538-303791108f95"),
+  sofaRattan: UNSPLASH("1555041469-a586c61ea9bc"),
+  sofaLinen: UNSPLASH("1540574163026-643ea20ade25"),
+  tableTeak: UNSPLASH("1532372320572-cda25653a26d"),
+  interiorSofa: UNSPLASH("1618221195710-dd6b41faaea6"),
+  interiorTable: UNSPLASH("1600210492486-724fe5c67fb0"),
+  interiorDecor: UNSPLASH("1595428774223-ef52624120d2"),
+};
+
 function room(
   partial: Omit<
     RoomDoc,
@@ -121,6 +135,7 @@ const BALE_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/sinnerlig-pendant-lamp-bamboo-handmade-70315030/",
+        imageUrl: IMG.pendant,
         priceUsd: 99.99,
         inStock: true,
         dimensions: '20"W x 21"H',
@@ -135,6 +150,7 @@ const BALE_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/misterhult-pendant-lamp-bamboo-handmade-40441025/",
+        imageUrl: IMG.lampWarm,
         priceUsd: 79.99,
         originalPriceText: "$99.99",
         inStock: true,
@@ -152,6 +168,7 @@ const BALE_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/torared-pendant-lamp-shade-sedge-handmade-20430382/",
+        imageUrl: IMG.lampWarm,
         priceUsd: 29.99,
         inStock: true,
         rentFriendly: true,
@@ -185,6 +202,7 @@ const BALE_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/stockholm-sofa-seglora-natural-20245049/",
+        imageUrl: IMG.sofaRattan,
         priceUsd: 1799,
         inStock: true,
         dimensions: '83"L x 34"W x 31"H',
@@ -199,6 +217,7 @@ const BALE_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/uppland-sofa-blekinge-white-s19384116/",
+        imageUrl: IMG.sofaLinen,
         priceUsd: 849,
         inStock: true,
         dimensions: '89"L x 36"W x 36"H',
@@ -214,6 +233,7 @@ const BALE_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/utaker-stackable-bed-pine-30360487/",
+        imageUrl: IMG.sofaLinen,
         priceUsd: 299,
         inStock: true,
         rentFriendly: true,
@@ -246,6 +266,7 @@ const BALE_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/stockholm-coffee-table-walnut-veneer-70239710/",
+        imageUrl: IMG.tableTeak,
         priceUsd: 299,
         inStock: true,
         dimensions: '70"L x 23"W x 15"H',
@@ -260,6 +281,7 @@ const BALE_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/listerby-coffee-table-oak-veneer-50515316/",
+        imageUrl: IMG.interiorTable,
         priceUsd: 199,
         inStock: true,
         rentFriendly: true,
@@ -275,6 +297,7 @@ const BALE_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/lack-coffee-table-white-stained-oak-effect-50319029/",
+        imageUrl: IMG.interiorDecor,
         priceUsd: 49.99,
         inStock: true,
         rentFriendly: true,
@@ -310,6 +333,7 @@ const JOGLO_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/sinnerlig-pendant-lamp-bamboo-handmade-70315030/",
+        imageUrl: IMG.pendant,
         priceUsd: 99.99,
         inStock: true,
         dimensions: '20"W x 21"H',
@@ -324,6 +348,7 @@ const JOGLO_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/ranarp-pendant-lamp-off-white-30390970/",
+        imageUrl: IMG.lampWarm,
         priceUsd: 49.99,
         inStock: true,
         rentFriendly: true,
@@ -339,6 +364,7 @@ const JOGLO_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/hektar-pendant-lamp-dark-gray-40390371/",
+        imageUrl: IMG.lampWarm,
         priceUsd: 39.99,
         inStock: true,
         rentFriendly: true,
@@ -371,6 +397,7 @@ const JOGLO_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/stockholm-sofa-seglora-natural-20245049/",
+        imageUrl: IMG.sofaRattan,
         priceUsd: 1799,
         inStock: true,
         dimensions: '83"L x 34"W x 31"H',
@@ -385,6 +412,7 @@ const JOGLO_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/kivik-sofa-tibbleby-beige-gray-s09440599/",
+        imageUrl: IMG.interiorSofa,
         priceUsd: 799,
         inStock: true,
         dimensions: '74"L x 37"W x 32"H',
@@ -400,6 +428,7 @@ const JOGLO_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/uppland-sofa-blekinge-white-s19384116/",
+        imageUrl: IMG.sofaLinen,
         priceUsd: 849,
         inStock: true,
         rentFriendly: true,
@@ -432,6 +461,7 @@ const JOGLO_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/stockholm-coffee-table-walnut-veneer-70239710/",
+        imageUrl: IMG.tableTeak,
         priceUsd: 299,
         inStock: true,
         dimensions: '70"L x 23"W x 15"H',
@@ -446,6 +476,7 @@ const JOGLO_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/listerby-coffee-table-oak-veneer-50515316/",
+        imageUrl: IMG.interiorTable,
         priceUsd: 199,
         inStock: true,
         savingsPercent: 33,
@@ -460,6 +491,7 @@ const JOGLO_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/lack-coffee-table-white-stained-oak-effect-50319029/",
+        imageUrl: IMG.interiorDecor,
         priceUsd: 49.99,
         inStock: true,
         rentFriendly: true,

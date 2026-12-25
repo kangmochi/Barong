@@ -38,14 +38,24 @@ export async function getSession(): Promise<UserInfo | NoUserInfo> {
 
 /**
  * Forces a fresh WorkOS AuthKit session/token refresh when Convex requests
- * `forceRefreshToken: true`, degrading safely to the current session on error.
+ * `forceRefreshToken: true`. Returns `null` on failure — NEVER falls back to
+ * a potentially expired/rejected session token.
  */
-export async function getRefreshedSession(): Promise<UserInfo | NoUserInfo> {
-  if (!isWorkosConfigured()) return GUEST_SESSION;
+export async function getRefreshedSession(): Promise<UserInfo | null> {
+  if (!isWorkosConfigured()) return null;
   try {
-    return await refreshSession({ ensureSignedIn: false });
+    const refreshed = await refreshSession({ ensureSignedIn: false });
+    if (
+      refreshed &&
+      "accessToken" in refreshed &&
+      typeof refreshed.accessToken === "string" &&
+      refreshed.accessToken.length > 0
+    ) {
+      return refreshed;
+    }
+    return null;
   } catch {
-    return await getSession();
+    return null;
   }
 }
 

@@ -175,7 +175,11 @@ export function useRoomVotes(
   );
   return useMemo(() => {
     if (!votesQuery) {
-      return { counts: {} as Record<string, number>, myVotedProductIds: [] as string[] };
+      return {
+        counts: {} as Record<string, number>,
+        myVotedProductIds: [] as string[],
+        truncated: false,
+      };
     }
     return votesQuery;
   }, [votesQuery]);

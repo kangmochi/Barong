@@ -19,6 +19,10 @@ export const SUPPORTED_CURRENCIES = [
 
 export type CurrencyCode = (typeof SUPPORTED_CURRENCIES)[number];
 
+export const CURRENCY_RATES_UPDATED_AT = "2026-12-25";
+export const CURRENCY_RATES_SOURCE =
+  "Static reference FX snapshot (USD base, approximate display conversion)";
+
 export const CURRENCY_RATES_FROM_USD: Record<CurrencyCode, number> = {
   USD: 1,
   IDR: 16200,
@@ -87,8 +91,8 @@ export const SourcedProductSchema = z.object({
     .string()
     .url()
     .refine(
-      (url) => url.startsWith("https://") || url.startsWith("http://"),
-      "Only http(s) store URLs are allowed"
+      (url) => url.startsWith("https://"),
+      "Only https:// store URLs are allowed"
     ),
   imageUrl: z.string().url().optional(),
   priceUsd: z.number().positive(),
@@ -113,8 +117,10 @@ export function formatCurrency(
   if (currency === "IDR" || currency === "JPY" || currency === "KRW") {
     return `${symbol}${Math.round(converted).toLocaleString("en-US")}`;
   }
-  return `${symbol}${converted.toLocaleString("en-US", {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
+  const roundedCents = Math.round(converted * 100) / 100;
+  const hasCents = Math.abs(roundedCents - Math.round(roundedCents)) > 1e-6;
+  return `${symbol}${roundedCents.toLocaleString("en-US", {
+    minimumFractionDigits: hasCents ? 2 : 0,
+    maximumFractionDigits: 2,
   })}`;
 }

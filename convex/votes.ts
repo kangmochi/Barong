@@ -26,6 +26,13 @@ export const toggleVote = mutation({
   ): Promise<{ voted: boolean; voteId?: string }> => {
     const room = await ctx.db.get("rooms", args.roomId);
     if (!room) throw new Error("Room not found.");
+    // Shared demo rooms are strictly read-only on the server so visitors cannot
+    // mutate shared demo state. Demo votes stay local in the visitor's session.
+    if (room.isDemo) {
+      throw new Error(
+        "Demo rooms are read-only previews. Upload your own room for collaborative voting."
+      );
+    }
     const identity = await ctx.auth.getUserIdentity();
     if (!canViewRoom(room, identity?.subject)) {
       throw new Error("Not authorized to vote on this room.");
@@ -34,7 +41,7 @@ export const toggleVote = mutation({
     const voterKey = identity?.subject
       ? identity.subject.slice(0, 160)
       : (args.voterKey?.trim() ?? "").slice(0, 128);
-    if (!identity && !/^[a-zA-Z0-9_-]{12,128}$/.test(voterKey)) {
+    if (!identity && !/^[a-zA-Z0-9_-]{16,128}$/.test(voterKey)) {
       throw new Error(
         "A valid guest session key or WorkOS sign-in is required to vote."
       );
@@ -127,9 +134,10 @@ export const listRoomVotes = query({
   ): Promise<{
     counts: Record<string, number>;
     myVotedProductIds: string[];
+    truncated: boolean;
   }> => {
     const room = await ctx.db.get("rooms", args.roomId);
-    if (!room) return { counts: {}, myVotedProductIds: [] };
+    if (!room) return { counts: {}, myVotedProductIds: [], truncated: false };
     const identity = await ctx.auth.getUserIdentity();
     if (!canViewRoom(room, identity?.subject)) {
       throw new Error("Not authorized to view this room.");
@@ -139,10 +147,13 @@ export const listRoomVotes = query({
       0,
       160
     );
-    const votes = await ctx.db
+    const MAX_VOTES_READ = 1000;
+    const rawVotes = await ctx.db
       .query("votes")
       .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
-      .collect();
+      .take(MAX_VOTES_READ + 1);
+    const truncated = rawVotes.length > MAX_VOTES_READ;
+    const votes = truncated ? rawVotes.slice(0, MAX_VOTES_READ) : rawVotes;
 
     const counts: Record<string, number> = {};
     const mine = new Set<string>();
@@ -153,6 +164,6 @@ export const listRoomVotes = query({
         mine.add(pid);
       }
     }
-    return { counts, myVotedProductIds: [...mine] };
+    return { counts, myVotedProductIds: [...mine], truncated };
   },
 });

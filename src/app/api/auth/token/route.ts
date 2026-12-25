@@ -10,7 +10,22 @@ import { getRefreshedSession, getSession } from "@/lib/workos";
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const forceRefresh = url.searchParams.get("refresh") === "1";
-  const session = forceRefresh ? await getRefreshedSession() : await getSession();
+
+  if (forceRefresh) {
+    const refreshed = await getRefreshedSession();
+    if (!refreshed?.accessToken) {
+      return NextResponse.json(
+        { token: null, error: "refresh_failed" },
+        { status: 401, headers: { "Cache-Control": "no-store, max-age=0" } }
+      );
+    }
+    return NextResponse.json(
+      { token: refreshed.accessToken },
+      { headers: { "Cache-Control": "no-store, max-age=0" } }
+    );
+  }
+
+  const session = await getSession();
   const token =
     "accessToken" in session && typeof session.accessToken === "string"
       ? session.accessToken

@@ -505,7 +505,8 @@ export function StudioWorkspace({
       else next.add(product._id);
       return next;
     });
-    if (!isLive) return;
+    // Demo rooms stay strictly read-only on the server; keep demo votes local.
+    if (!isLive || room.isDemo) return;
     mutations
       .toggleVote({
         roomId: room._id,

@@ -10,17 +10,21 @@ import {
   type VisionPinItem,
   type VisionScanResponse,
 } from "../../types/barong";
+import {
+  decodeBase64HeaderBytes,
+  detectImageMagicMime,
+} from "./image-magic";
 
 const MISTRAL_CHAT_URL = "https://api.mistral.ai/v1/chat/completions";
 const DEFAULT_VISION_MODEL = "mistral-5-flash";
 const MISTRAL_TIMEOUT_MS = 45_000;
-const MAX_BASE64_CHARS = 15 * 1024 * 1024;
+// Exact base64 character limit for 10 MiB decoded binary payload
+const MAX_BASE64_CHARS = Math.ceil((10 * 1024 * 1024) / 3) * 4;
 
 const ALLOWED_MIME_TYPES = new Set([
   "image/jpeg",
   "image/png",
   "image/webp",
-  "image/gif",
 ]);
 
 const ALLOWED_CATEGORIES = new Set(VisionPinItemSchema.shape.category.options);
@@ -105,8 +109,22 @@ function normalizeImageInput(imageBase64: string, mimeType: string): NormalizedI
   if (base64.length > MAX_BASE64_CHARS) {
     throw new MistralVisionError("Room image payload exceeds 10 MB limit.");
   }
+  if (base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+    throw new MistralVisionError("Room image payload is not valid base64.");
+  }
+  const headerBytes = decodeBase64HeaderBytes(base64);
+  const detectedMime = headerBytes ? detectImageMagicMime(headerBytes) : null;
+  if (!detectedMime) {
+    throw new MistralVisionError(
+      "Room image failed raster magic-byte validation (JPG, PNG, or WebP required)."
+    );
+  }
 
-  return { base64, mimeType: mime, dataUrl: `data:${mime};base64,${base64}` };
+  return {
+    base64,
+    mimeType: detectedMime,
+    dataUrl: `data:${detectedMime};base64,${base64}`,
+  };
 }
 
 function stripJsonFences(text: string): string {
@@ -232,9 +250,8 @@ async function requestMistralVision(
   const isReasoningModel = /^(mistral-5|magistral)/i.test(model);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), MISTRAL_TIMEOUT_MS);
-  let response: Response;
   try {
-    response = await fetch(MISTRAL_CHAT_URL, {
+    const response = await fetch(MISTRAL_CHAT_URL, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -259,32 +276,33 @@ async function requestMistralVision(
       }),
       signal: controller.signal,
     });
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      throw new MistralVisionError(
+        `Mistral Vision HTTP ${response.status}: ${body.slice(0, 240)}`,
+        { status: response.status }
+      );
+    }
+
+    const payload = (await response.json()) as {
+      choices?: Array<{
+        finish_reason?: string;
+        message?: { content?: unknown };
+      }>;
+    };
+    return {
+      finishReason: payload.choices?.[0]?.finish_reason,
+      content: payload.choices?.[0]?.message?.content,
+    };
   } catch (error) {
-    clearTimeout(timer);
+    if (error instanceof MistralVisionError) throw error;
     throw new MistralVisionError(
       `Mistral Vision request failed: ${error instanceof Error ? error.message : String(error)}`
     );
+  } finally {
+    clearTimeout(timer);
   }
-  clearTimeout(timer);
-
-  if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new MistralVisionError(
-      `Mistral Vision HTTP ${response.status}: ${body.slice(0, 240)}`,
-      { status: response.status }
-    );
-  }
-
-  const payload = (await response.json()) as {
-    choices?: Array<{
-      finish_reason?: string;
-      message?: { content?: unknown };
-    }>;
-  };
-  return {
-    finishReason: payload.choices?.[0]?.finish_reason,
-    content: payload.choices?.[0]?.message?.content,
-  };
 }
 
 async function callMistralVisionJson(

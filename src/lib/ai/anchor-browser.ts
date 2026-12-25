@@ -8,10 +8,13 @@
  * Server-side only: reads ANCHORBROWSER_API_KEY (+ MISTRAL_API_KEY).
  */
 import { assertSafePublicUrl, FirecrawlError } from "./firecrawl";
+import { detectImageMagicMime } from "./image-magic";
 
 const ANCHOR_BASE_URL = "https://api.anchorbrowser.io";
 const MISTRAL_CHAT_URL = "https://api.mistral.ai/v1/chat/completions";
 const REQUEST_TIMEOUT_MS = 65_000;
+const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
+const ALLOWED_SCREENSHOT_MIME = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 export class AnchorBrowserError extends Error {
   readonly status?: number;
@@ -54,16 +57,69 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+async function readBytesWithLimit(
+  response: Response,
+  maxBytes: number
+): Promise<Uint8Array> {
+  const contentLengthHeader = response.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new AnchorBrowserError(
+        `Anchor Browser screenshot exceeded ${maxBytes} byte limit (${declared} bytes).`
+      );
+    }
+  }
+
+  if (!response.body) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new AnchorBrowserError(
+        `Anchor Browser screenshot exceeded ${maxBytes} byte limit.`
+      );
+    }
+    return buf;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new AnchorBrowserError(
+          `Anchor Browser screenshot exceeded ${maxBytes} byte limit.`
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
 async function captureAnchorScreenshot(
   safeUrl: string
-): Promise<{ bytes: Uint8Array; mimeType: string }> {
+): Promise<{ bytes: Uint8Array; mimeType: string; resolvedUrl?: string }> {
   const apiKey = getAnchorApiKey();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
-  let response: Response;
   try {
-    response = await fetch(`${ANCHOR_BASE_URL}/v1/tools/screenshot`, {
+    const response = await fetch(`${ANCHOR_BASE_URL}/v1/tools/screenshot`, {
       method: "POST",
       headers: {
         "anchor-api-key": apiKey,
@@ -79,40 +135,52 @@ async function captureAnchorScreenshot(
       }),
       signal: controller.signal,
     });
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      throw new AnchorBrowserError(
+        `Anchor Browser /v1/tools/screenshot HTTP ${response.status}: ${body.slice(0, 220)}`,
+        response.status
+      );
+    }
+
+    const contentType =
+      response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ||
+      "image/png";
+    if (!ALLOWED_SCREENSHOT_MIME.has(contentType)) {
+      throw new AnchorBrowserError(
+        `Anchor Browser returned unexpected screenshot MIME type: ${contentType}`
+      );
+    }
+
+    const bytes = await readBytesWithLimit(response, MAX_SCREENSHOT_BYTES);
+    if (bytes.byteLength < 100) {
+      throw new AnchorBrowserError(
+        `Anchor Browser returned an invalid screenshot size (${bytes.byteLength} bytes).`
+      );
+    }
+
+    const detectedMime = detectImageMagicMime(bytes);
+    if (!detectedMime) {
+      throw new AnchorBrowserError(
+        "Anchor Browser screenshot failed raster magic-byte validation."
+      );
+    }
+
+    const resolvedHeader =
+      response.headers.get("x-final-url") ??
+      response.headers.get("x-resolved-url") ??
+      undefined;
+
+    return { bytes, mimeType: detectedMime, resolvedUrl: resolvedHeader };
   } catch (error) {
-    clearTimeout(timer);
+    if (error instanceof AnchorBrowserError) throw error;
     throw new AnchorBrowserError(
       `Anchor Browser screenshot request failed: ${error instanceof Error ? error.message : String(error)}`
     );
+  } finally {
+    clearTimeout(timer);
   }
-  clearTimeout(timer);
-
-  if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new AnchorBrowserError(
-      `Anchor Browser /v1/tools/screenshot HTTP ${response.status}: ${body.slice(0, 220)}`,
-      response.status
-    );
-  }
-
-const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
-const ALLOWED_SCREENSHOT_MIME = new Set(["image/png", "image/jpeg", "image/webp"]);
-
-  const contentType =
-    response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ||
-    "image/png";
-  if (!ALLOWED_SCREENSHOT_MIME.has(contentType)) {
-    throw new AnchorBrowserError(
-      `Anchor Browser returned unexpected screenshot MIME type: ${contentType}`
-    );
-  }
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength < 100 || bytes.byteLength > MAX_SCREENSHOT_BYTES) {
-    throw new AnchorBrowserError(
-      `Anchor Browser returned an invalid screenshot size (${bytes.byteLength} bytes).`
-    );
-  }
-  return { bytes, mimeType: contentType };
 }
 
 interface ScreenshotSignals {
@@ -179,7 +247,6 @@ async function readSignalsFromScreenshot(
       }),
       signal: controller.signal,
     });
-    clearTimeout(timer);
     if (!res.ok) return {};
     const payload = (await res.json()) as {
       choices?: Array<{ message?: { content?: unknown } }>;
@@ -212,8 +279,9 @@ async function readSignalsFromScreenshot(
     }
     return out;
   } catch {
-    clearTimeout(timer);
     return {};
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -234,13 +302,13 @@ export async function verifyProductListing(
     throw error;
   }
 
-  const { bytes, mimeType } = await captureAnchorScreenshot(safeUrl);
+  const { bytes, mimeType, resolvedUrl } = await captureAnchorScreenshot(safeUrl);
   const screenshotBase64 = bytesToBase64(bytes);
   const signals = await readSignalsFromScreenshot(screenshotBase64, mimeType);
 
   const result: VerifyProductListingResult = {
     verifiedUrl: safeUrl,
-    finalUrl: safeUrl,
+    ...(resolvedUrl ? { finalUrl: resolvedUrl } : {}),
     screenshotBase64,
     screenshotMimeType: mimeType,
     checkedAt: Date.now(),

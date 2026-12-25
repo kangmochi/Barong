@@ -2,11 +2,14 @@
  * BARONG — Security & Correctness Regression Checks
  * Verifies:
  * 1. Firecrawl social-host trailing-dot blocking
- * 2. Expanded SSRF URL guard (CGNAT, benchmark, multicast, IPv6 unspecified, loopback)
+ * 2. Expanded SSRF URL guard (CGNAT, benchmark, multicast, IPv6 multicast/IPv4-compat/NAT64/loopback)
  * 3. Dot-boundary store naming (`evilikea.com` !== `IKEA`)
- * 4. Locale-safe price parsing (rejects IDR/JPY/KRW; handles US & EU decimals)
- * 5. Image & external URL sanitizers (`//host`, `/\host`, `.svg/`)
- * 6. Mastra budget optimizer selecting cheaper alternative when match exceeds budget
+ * 4. Strict USD locale-safe price parsing (rejects foreign symbols/codes with or without space)
+ * 5. Currency precision formatting matching CSV (`$1.99` stays `$1.99`)
+ * 6. HTTPS-only `SourcedProductSchema`
+ * 7. Binary raster magic-byte validation (JPEG/PNG/WebP accepted; GIF/SVG/HTML/fake PNG rejected)
+ * 8. Image & external URL sanitizers (`//host`, `/\host`, `.svg/`)
+ * 9. Mastra budget optimizer selecting cheaper alternative under budget & aligning totalUsd
  *
  * Run with: `npx tsx scripts/security-check.ts`
  */
@@ -17,8 +20,10 @@ import {
   parsePriceValue,
   storeNameFromUrl,
 } from "../src/lib/ai/firecrawl";
+import { detectImageMagicMime } from "../src/lib/ai/image-magic";
 import { optimizeBudgetSelection } from "../src/lib/ai/mastra-agent";
 import { sanitizeExternalUrl, sanitizeImageUrl } from "../src/components/product/url";
+import { formatCurrency, SourcedProductSchema } from "../src/types/barong";
 
 // 1. Firecrawl social-host blocking (including trailing dots, www, subdomains, /p/)
 const blockedSocial = [
@@ -42,7 +47,7 @@ assert.equal(
   false
 );
 
-// 2. Expanded SSRF guard (must reject loopback, RFC1918, CGNAT, benchmark, multicast, IPv6 ::)
+// 2. Expanded SSRF guard (IPv4 private/CGNAT/benchmark/multicast + IPv6 multicast/IPv4-compat/NAT64/loopback)
 const blockedSsrfUrls = [
   "https://localhost/admin",
   "https://localhost./admin",
@@ -57,6 +62,12 @@ const blockedSsrfUrls = [
   "https://[::]/unspecified",
   "https://[::1]/loopback",
   "https://[::ffff:127.0.0.1]/mapped",
+  "https://[::7f00:1]/ipv4compat",
+  "https://[::127.0.0.1]/ipv4compat-dotted",
+  "https://[ff02::1]/ipv6-multicast",
+  "https://[64:ff9b::1]/nat64",
+  "https://[fe80::1]/link-local",
+  "https://[fc00::1]/ula",
   "https://metadata.google.internal/computeMetadata/v1/",
   "https://intranet/secret",
   "https://user:pass@www.ikea.com/p/1",
@@ -90,18 +101,93 @@ assert.notEqual(
   "notamazon.com must not match Amazon"
 );
 
-// 4. Locale-safe price parsing
+// 4. Strict USD locale-safe price parsing (rejects ALL non-USD currencies with or without spaces)
 assert.equal(parsePriceValue("$1,299.00"), 1299);
 assert.equal(parsePriceValue("$99.99"), 99.99);
-assert.equal(parsePriceValue("€1.299,00"), 1299);
+assert.equal(parsePriceValue("USD 149.50"), 149.5);
 assert.equal(parsePriceValue("1299,00"), 1299);
 assert.equal(parsePriceValue("1.299,50"), 1299.5);
-assert.equal(parsePriceValue("Rp 1.299.000"), undefined);
-assert.equal(parsePriceValue("IDR 2.500.000"), undefined);
-assert.equal(parsePriceValue("¥15,000"), undefined);
-assert.equal(parsePriceValue("₩150,000"), undefined);
+const rejectedForeignPrices = [
+  "Rp 1.299.000",
+  "IDR 2.500.000",
+  "IDR2.500",
+  "JPY15000",
+  "KRW50000",
+  "€1.299,00",
+  "EUR 1299",
+  "£1,299.00",
+  "GBP 499",
+  "¥15,000",
+  "₩150,000",
+];
+for (const foreign of rejectedForeignPrices) {
+  assert.equal(
+    parsePriceValue(foreign),
+    undefined,
+    `Expected non-USD price rejected: ${foreign}`
+  );
+}
 
-// 5. Image URL sanitizer (blocks //host, /\host, remote & local .svg/)
+// 5. Currency precision formatting (matches CSV cents for fractional USD)
+assert.equal(formatCurrency(1.99, "USD"), "$1.99");
+assert.equal(formatCurrency(99.99, "USD"), "$99.99");
+assert.equal(formatCurrency(1799, "USD"), "$1,799");
+assert.equal(formatCurrency(10, "IDR"), "Rp162,000");
+
+// 6. SourcedProductSchema rejects http:// and requires https://
+assert.equal(
+  SourcedProductSchema.safeParse({
+    title: "Test Lamp",
+    storeName: "IKEA",
+    productUrl: "http://www.ikea.com/us/en/p/test-123/",
+    priceUsd: 49.99,
+  }).success,
+  false
+);
+assert.equal(
+  SourcedProductSchema.safeParse({
+    title: "Test Lamp",
+    storeName: "IKEA",
+    productUrl: "https://www.ikea.com/us/en/p/test-123/",
+    priceUsd: 49.99,
+  }).success,
+  true
+);
+
+// 7. Binary magic-byte validation
+assert.equal(
+  detectImageMagicMime(
+    new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0])
+  ),
+  "image/jpeg"
+);
+assert.equal(
+  detectImageMagicMime(
+    new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+  ),
+  "image/png"
+);
+assert.equal(
+  detectImageMagicMime(
+    new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+  ),
+  "image/webp"
+);
+// Reject GIF, SVG, HTML masquerading as image
+assert.equal(
+  detectImageMagicMime(new TextEncoder().encode("GIF89a0000000000")),
+  null
+);
+assert.equal(
+  detectImageMagicMime(new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'>")),
+  null
+);
+assert.equal(
+  detectImageMagicMime(new TextEncoder().encode("<!DOCTYPE html><html></html>")),
+  null
+);
+
+// 8. Image & external URL sanitizers (blocks //host, /\host, remote & local .svg/)
 const blockedImages = [
   "//evil.com/x.png",
   "/\\evil.com/x.png",
@@ -122,8 +208,6 @@ assert.equal(
   "/images/hero-bale-bali.jpg"
 );
 assert.equal(sanitizeImageUrl("https://evil.com/x.png"), "https://evil.com/x.png");
-
-// 6. External URL sanitizer
 assert.equal(sanitizeExternalUrl("http://ikea.com/p/1"), null);
 assert.equal(sanitizeExternalUrl("javascript:alert(1)"), null);
 assert.equal(
@@ -133,7 +217,7 @@ assert.equal(
   "https://www.ikea.com/us/en/p/sinnerlig-pendant-lamp-bamboo-handmade-70315030/"
 );
 
-// 7. Mastra budget optimizer regression (cheaper dupe recommended when primary match exceeds budget)
+// 9. Mastra budget optimizer & persisted-selection consistency invariant
 const opt = optimizeBudgetSelection(
   [
     {
@@ -169,9 +253,25 @@ const opt = optimizeBudgetSelection(
 );
 assert.equal(opt.totalUsd, 50, "Optimizer must downgrade to $50 dupe under $60 budget");
 assert.equal(opt.withinBudget, true);
-assert.equal(
-  opt.selections[0]?.productUrl,
-  "https://www.ikea.com/us/en/p/budget-pendant-50/"
+const recommendedUrl = opt.selections[0]?.productUrl;
+assert.equal(recommendedUrl, "https://www.ikea.com/us/en/p/budget-pendant-50/");
+
+// Simulate storeSourcedProducts URL deduplication & persisted selection resolution
+const simulatedCandidates = [
+  { productUrl: "https://www.ikea.com/us/en/p/designer-pendant-100/", kind: "match", priceUsd: 100 },
+  { productUrl: "https://www.ikea.com/us/en/p/budget-pendant-50/", kind: "dupe", priceUsd: 50 },
+  { productUrl: "https://www.ikea.com/us/en/p/budget-pendant-50/", kind: "dupe", priceUsd: 55 }, // duplicate URL ignored
+];
+const seen = new Set<string>();
+const persisted = simulatedCandidates.filter((p) => {
+  const k = p.productUrl.toLowerCase();
+  if (seen.has(k)) return false;
+  seen.add(k);
+  return true;
+});
+const selected = persisted.find(
+  (p) => p.productUrl.toLowerCase() === recommendedUrl?.toLowerCase()
 );
+assert.equal(selected?.priceUsd, opt.totalUsd, "Persisted selection price must match optimizer totalUsd");
 
 console.log("[PASS] All Barong security & correctness regression checks passed.");

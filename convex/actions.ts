@@ -1,5 +1,6 @@
 "use node";
 
+import { createHash } from "node:crypto";
 import { v } from "convex/values";
 import { action, internalAction, type ActionCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
@@ -32,11 +33,32 @@ const FIRECRAWL_CALLS_PER_PIN = 4;
 const MAX_WORKFLOW_PINS = 6;
 
 /**
- * Rate-limit key derived ONLY from server-verified identity. Guests share a
- * single global bucket so rotating a client-supplied key cannot bypass limits.
+ * Per-actor rate-limit key: signed-in subject, or per-browser guest actor key
+ * (falling back to a global safety ceiling only when neither is present).
  */
-function rateLimitUserKey(subject?: string): string {
-  return subject ?? "guest:global";
+function actorRateLimitKey(subject?: string, guestKey?: string): string {
+  if (subject) return subject.slice(0, 160);
+  const trimmed = guestKey?.trim();
+  if (trimmed && /^[a-zA-Z0-9_-]{16,128}$/.test(trimmed)) {
+    return `guest_actor:${trimmed}`.slice(0, 160);
+  }
+  return "guest:global_ceiling";
+}
+
+function buildSourcingCacheKey(parts: {
+  searchQuery: string;
+  label: string;
+  category: string;
+  styleNotes?: string;
+}): string {
+  const canonical = JSON.stringify({
+    q: normalizeQuery(parts.searchQuery),
+    l: normalizeQuery(parts.label),
+    c: parts.category.trim().toLowerCase(),
+    s: normalizeQuery(parts.styleNotes ?? ""),
+  });
+  const digest = createHash("sha256").update(canonical).digest("hex");
+  return `source:v2:${digest}`;
 }
 
 interface ProductInsertPayload {
@@ -120,11 +142,17 @@ async function enforceActorAndGlobalRateLimit(
   limitAction: RateAction,
   cost = 1
 ): Promise<string> {
-  const userKey = rateLimitUserKey(subject);
-  if (!subject && guestKey && guestKey.trim().length >= 12) {
-    const actorConfig = RATE_LIMITS[limitAction];
-    const actorLimit = Math.max(2, Math.floor(actorConfig.limit / 2));
-    const actorKey = `guest_actor:${guestKey.trim()}`.slice(0, 200);
+  const actorConfig = RATE_LIMITS[limitAction];
+  if (subject) {
+    const key = subject.slice(0, 200);
+    await enforceRateLimit(ctx, key, limitAction, cost);
+    return key;
+  }
+
+  const trimmedGuest = guestKey?.trim();
+  if (trimmedGuest && /^[a-zA-Z0-9_-]{16,128}$/.test(trimmedGuest)) {
+    const actorLimit = Math.max(3, Math.floor(actorConfig.limit / 2));
+    const actorKey = `guest_actor:${trimmedGuest}`.slice(0, 200);
     const actorRes = await ctx.runMutation(internal.rateLimits.consumeRateLimit, {
       userKey: actorKey,
       action: limitAction,
@@ -138,9 +166,32 @@ async function enforceActorAndGlobalRateLimit(
         `Rate limit reached for ${limitAction}. Try again in ${waitSeconds}s.`
       );
     }
+    // High global safety ceiling prevents runaway spend without one guest
+    // starving other visitors during normal demos.
+    const ceilingRes = await ctx.runMutation(
+      internal.rateLimits.consumeRateLimit,
+      {
+        userKey: "guest:global_ceiling",
+        action: limitAction,
+        limit: actorConfig.limit * 5,
+        windowMs: actorConfig.windowMs,
+        cost,
+      }
+    );
+    if (!ceilingRes.allowed) {
+      const waitSeconds = Math.max(
+        1,
+        Math.ceil(ceilingRes.retryAfterMs / 1000)
+      );
+      throw new Error(
+        `Service rate limit reached for ${limitAction}. Try again in ${waitSeconds}s.`
+      );
+    }
+    return actorKey;
   }
-  await enforceRateLimit(ctx, userKey, limitAction, cost);
-  return userKey;
+
+  await enforceRateLimit(ctx, "guest:global_ceiling", limitAction, cost);
+  return "guest:global_ceiling";
 }
 
 async function enforceRateLimit(
@@ -479,19 +530,20 @@ export const sourcePin = internalAction({
       };
     }
     const { pin } = context;
-    const userKey = args.userKey?.trim()?.slice(0, 160) || "guest:global";
+    const userKey = args.userKey?.trim()?.slice(0, 160) || "guest:global_ceiling";
 
     await ctx.runMutation(internal.pins.setPinStatus, {
       pinId: args.pinId,
       sourcingStatus: "searching",
     });
 
-    // Include query, label, and styleNotes in cache key so dupes never leak
-    // across pins that share a generic searchQuery.
-    const cacheKey = `source:${normalizeQuery(pin.searchQuery)}|${normalizeQuery(pin.label).slice(0, 48)}|${normalizeQuery(pin.styleNotes ?? "").slice(0, 48)}`.slice(
-      0,
-      240
-    );
+    // Collision-free SHA-256 cache key covering query, label, category, and styleNotes.
+    const cacheKey = buildSourcingCacheKey({
+      searchQuery: pin.searchQuery,
+      label: pin.label,
+      category: pin.category,
+      styleNotes: pin.styleNotes,
+    });
 
     try {
       let payload: { matches: SourcedProduct[]; dupes: DupeProduct[] } | null =
@@ -517,15 +569,10 @@ export const sourcePin = internalAction({
         }
       }
 
-      // Only consume Firecrawl quota on cache misses.
+      // Only consume Firecrawl quota on cache misses, metered by actual HTTP calls made.
       if (!payload) {
         try {
-          await enforceRateLimit(
-            ctx,
-            userKey,
-            "firecrawl_search",
-            FIRECRAWL_CALLS_PER_PIN
-          );
+          await enforceRateLimit(ctx, userKey, "firecrawl_search", 1);
         } catch {
           await ctx.runMutation(internal.pins.setPinStatus, {
             pinId: args.pinId,
@@ -539,10 +586,16 @@ export const sourcePin = internalAction({
           };
         }
 
+        let actualCalls = 0;
+        const onApiCall = () => {
+          actualCalls += 1;
+        };
+
         const matches = await sourceProductsForPin(pin.searchQuery, {
           limit: 4,
           scrapeTop: 2,
           maxResults: 6,
+          onApiCall,
         });
         const primary = pickPrimaryMatch(matches);
         let dupes: DupeProduct[] = [];
@@ -553,12 +606,24 @@ export const sourcePin = internalAction({
                 pin.label,
                 primary.priceUsd,
                 pin.styleNotes,
-                { limit: 4, maxResults: 4 }
+                { limit: 4, maxResults: 4, onApiCall }
               )
             );
           } catch {
             dupes = [];
           }
+        }
+        // Record remaining actual calls beyond the 1 pre-checked unit.
+        if (actualCalls > 1) {
+          await ctx
+            .runMutation(internal.rateLimits.consumeRateLimit, {
+              userKey: userKey.slice(0, 200),
+              action: "firecrawl_search",
+              limit: RATE_LIMITS.firecrawl_search.limit,
+              windowMs: RATE_LIMITS.firecrawl_search.windowMs,
+              cost: actualCalls - 1,
+            })
+            .catch(() => {});
         }
         payload = { matches, dupes };
         await ctx.runMutation(internal.cache.setScrapeCache, {
@@ -589,16 +654,25 @@ export const sourcePin = internalAction({
         };
       }
 
-      await ctx.runMutation(internal.pins.storeSourcedProducts, {
+      const stored = await ctx.runMutation(internal.pins.storeSourcedProducts, {
         pinId: args.pinId,
         roomId: pin.roomId,
         products,
       });
 
+      if (stored.saved.length === 0) {
+        return {
+          pinId: args.pinId,
+          status: "error",
+          productCount: 0,
+          fromCache,
+        };
+      }
+
       return {
         pinId: args.pinId,
         status: "ready",
-        productCount: products.length,
+        productCount: stored.saved.length,
         fromCache,
       };
     } catch {
@@ -631,7 +705,7 @@ export const verifyProductLive = action({
     args
   ): Promise<{
     status: "completed" | "no_signal" | "failed";
-    verificationId: Id<"browserVerifications">;
+    verificationId?: Id<"browserVerifications">;
     productId: Id<"products">;
     livePriceUsd?: number;
     inStock?: boolean;
@@ -662,6 +736,37 @@ export const verifyProductLive = action({
       args.guestKey,
       "anchor_verify"
     );
+
+    // Demo rooms stay strictly read-only on the server: run Anchor Browser live
+    // and return ephemeral proof directly to this caller without mutating shared
+    // demo products, browserVerifications, or Convex storage.
+    if (room.isDemo) {
+      try {
+        const live = await verifyProductListing(product.productUrl);
+        const hasLiveSignal =
+          live.livePriceUsd !== undefined || live.inStock !== undefined;
+        const runStatus: "completed" | "no_signal" = hasLiveSignal
+          ? "completed"
+          : "no_signal";
+        const dataUrl = `data:${live.screenshotMimeType};base64,${live.screenshotBase64}`;
+        return {
+          status: runStatus,
+          productId: args.productId,
+          screenshotUrl: dataUrl,
+          ...(hasLiveSignal ? { verifiedAt: live.checkedAt } : {}),
+          ...(live.livePriceUsd !== undefined
+            ? { livePriceUsd: live.livePriceUsd }
+            : {}),
+          ...(live.inStock !== undefined ? { inStock: live.inStock } : {}),
+        };
+      } catch (error) {
+        return {
+          status: "failed",
+          productId: args.productId,
+          error: errorMessage(error),
+        };
+      }
+    }
 
     const verificationId: Id<"browserVerifications"> =
       await ctx.runMutation(internal.verifications.createBrowserVerification, {
@@ -868,6 +973,7 @@ export const runMastraSourcing = action({
       );
 
       const savedByUrl = new Map<string, Id<"products">>();
+      let persistedTotalUsd = 0;
       for (let index = 0; index < output.pins.length; index += 1) {
         const pinId = pinIds[index];
         const pin = output.pins[index];
@@ -886,10 +992,12 @@ export const runMastraSourcing = action({
         const stored: {
           productIds: Id<"products">[];
           selectedProductId: Id<"products"> | null;
+          selectedPriceUsd: number;
           saved: Array<{
             productId: Id<"products">;
             productUrl: string;
             kind: "match" | "dupe";
+            priceUsd: number;
           }>;
         } = await ctx.runMutation(internal.pins.storeSourcedProducts, {
           pinId,
@@ -899,14 +1007,15 @@ export const runMastraSourcing = action({
             : {}),
           products,
         });
+        persistedTotalUsd += stored.selectedPriceUsd;
         for (const entry of stored.saved) {
-          savedByUrl.set(entry.productUrl, entry.productId);
+          savedByUrl.set(entry.productUrl.toLowerCase(), entry.productId);
         }
       }
 
       let verifiedCount = 0;
       for (const verified of output.verified ?? []) {
-        const productId = savedByUrl.get(verified.productUrl);
+        const productId = savedByUrl.get(verified.productUrl.toLowerCase());
         if (!productId) continue;
         try {
           const bytes = Buffer.from(verified.screenshotBase64, "base64");
@@ -966,6 +1075,7 @@ export const runMastraSourcing = action({
         }
       }
 
+      const roundedTotalUsd = Math.round(persistedTotalUsd * 100) / 100;
       const summary: {
         roomId: Id<"rooms">;
         roomStyleSummary: string;
@@ -979,11 +1089,11 @@ export const runMastraSourcing = action({
         roomStyleSummary: output.roomStyleSummary,
         isEmptyRoom: output.isEmptyRoom,
         pinIds,
-        totalUsd: output.totalUsd,
+        totalUsd: roundedTotalUsd,
         verifiedCount,
       };
-      if (output.withinBudget !== undefined) {
-        summary.withinBudget = output.withinBudget;
+      if (args.budgetLimitUsd !== undefined) {
+        summary.withinBudget = roundedTotalUsd <= args.budgetLimitUsd;
       }
       return summary;
     } catch (error) {
@@ -1026,7 +1136,7 @@ export const sourceAlternativesForPin = action({
       destructive: true,
       guestKey: args.guestKey,
     });
-    const userKey = rateLimitUserKey(identity?.subject);
+    const userKey = actorRateLimitKey(identity?.subject, args.guestKey);
 
     return await ctx.runAction(internal.actions.sourcePin, {
       pinId: args.pinId,

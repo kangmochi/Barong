@@ -10,6 +10,8 @@
 
 import type * as actions from "../actions.js";
 import type * as cache from "../cache.js";
+import type * as crons from "../crons.js";
+import type * as http from "../http.js";
 import type * as pins from "../pins.js";
 import type * as rateLimits from "../rateLimits.js";
 import type * as rooms from "../rooms.js";
@@ -26,6 +28,8 @@ import type {
 declare const fullApi: ApiFromModules<{
   actions: typeof actions;
   cache: typeof cache;
+  crons: typeof crons;
+  http: typeof http;
   pins: typeof pins;
   rateLimits: typeof rateLimits;
   rooms: typeof rooms;

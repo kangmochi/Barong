@@ -62,6 +62,7 @@ export const toggleVote = mutation({
       : [
           { key: `guest_actor:${voterKey}`.slice(0, 200), limit: 30 },
           { key: `guest_room:${String(args.roomId)}`.slice(0, 200), limit: 120 },
+          { key: "guest:global_ceiling", limit: 600 },
         ];
     for (const bucket of buckets) {
       const rlRow = await ctx.db
@@ -95,6 +96,9 @@ export const toggleVote = mutation({
 
     if (existing) {
       await ctx.db.delete("votes", existing._id);
+      await ctx.db.patch("products", args.productId, {
+        voteCount: Math.max(0, (product.voteCount ?? 1) - 1),
+      });
       return { voted: false };
     }
 
@@ -114,14 +118,19 @@ export const toggleVote = mutation({
     };
     if (voterName.length > 0) doc.voterName = voterName;
     const voteId = await ctx.db.insert("votes", doc);
+    await ctx.db.patch("products", args.productId, {
+      voteCount: (product.voteCount ?? 0) + 1,
+    });
     return { voted: true, voteId };
   },
 });
 
 /**
- * Privacy-safe realtime vote summary: returns aggregated per-product vote
- * counts and whether the current caller voted, WITHOUT exposing other users'
- * `voterKey` or `voterName` PII.
+ * Privacy-safe realtime vote summary:
+ * - Reads exact O(1) denormalized `voteCount` from each product row (never
+ *   truncates even with > 1,000 votes).
+ * - Reads only the caller's own votes via `by_room_voter` index so
+ *   `myVotedProductIds` is complete regardless of total room vote volume.
  */
 export const listRoomVotes = query({
   args: {
@@ -147,23 +156,31 @@ export const listRoomVotes = query({
       0,
       160
     );
-    const MAX_VOTES_READ = 1000;
-    const rawVotes = await ctx.db
-      .query("votes")
-      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
-      .take(MAX_VOTES_READ + 1);
-    const truncated = rawVotes.length > MAX_VOTES_READ;
-    const votes = truncated ? rawVotes.slice(0, MAX_VOTES_READ) : rawVotes;
 
+    const products = await ctx.db
+      .query("products")
+      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+      .take(200);
     const counts: Record<string, number> = {};
-    const mine = new Set<string>();
-    for (const vote of votes) {
-      const pid = String(vote.productId);
-      counts[pid] = (counts[pid] ?? 0) + 1;
-      if (callerKey && vote.voterKey === callerKey) {
-        mine.add(pid);
+    for (const prod of products) {
+      if (typeof prod.voteCount === "number" && prod.voteCount > 0) {
+        counts[String(prod._id)] = prod.voteCount;
       }
     }
-    return { counts, myVotedProductIds: [...mine], truncated };
+
+    const mine = new Set<string>();
+    if (callerKey) {
+      const callerVotes = await ctx.db
+        .query("votes")
+        .withIndex("by_room_voter", (q) =>
+          q.eq("roomId", args.roomId).eq("voterKey", callerKey)
+        )
+        .take(200);
+      for (const vote of callerVotes) {
+        mine.add(String(vote.productId));
+      }
+    }
+
+    return { counts, myVotedProductIds: [...mine], truncated: false };
   },
 });

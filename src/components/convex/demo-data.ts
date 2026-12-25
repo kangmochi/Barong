@@ -397,7 +397,7 @@ const JOGLO_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/stockholm-sofa-seglora-natural-20245049/",
-        imageUrl: IMG.sofaRattan,
+        imageUrl: IMG.sofaLinen,
         priceUsd: 1799,
         inStock: true,
         dimensions: '83"L x 34"W x 31"H',
@@ -428,7 +428,7 @@ const JOGLO_PINS: PinWithProducts[] = [
         storeName: "IKEA",
         productUrl:
           "https://www.ikea.com/us/en/p/uppland-sofa-blekinge-white-s19384116/",
-        imageUrl: IMG.sofaLinen,
+        imageUrl: IMG.sofaRattan,
         priceUsd: 849,
         inStock: true,
         rentFriendly: true,

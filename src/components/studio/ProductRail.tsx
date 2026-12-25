@@ -23,6 +23,7 @@ export function ProductRail({
   selectedProductId,
   verifyingProductId,
   votedProductIds,
+  voteCounts,
   onSelectProduct,
   onVerify,
   onVote,
@@ -37,6 +38,7 @@ export function ProductRail({
   selectedProductId: Id<"products"> | null;
   verifyingProductId: Id<"products"> | null;
   votedProductIds: ReadonlySet<string>;
+  voteCounts?: Record<string, number>;
   onSelectProduct: (product: ProductDoc) => void;
   onVerify: (product: ProductDoc) => void;
   onVote: (product: ProductDoc) => void;
@@ -115,6 +117,7 @@ export function ProductRail({
               isSelected={selectedProductId === product._id}
               isVerifying={verifyingProductId === product._id}
               voted={votedProductIds.has(product._id)}
+              voteCount={voteCounts?.[product._id] ?? 0}
               actionsDisabled={actionsDisabled}
               onSelect={onSelectProduct}
               onVerify={onVerify}

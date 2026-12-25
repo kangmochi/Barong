@@ -7,7 +7,11 @@
  * Mistral Vision (with optional fallback to HTTP metadata).
  * Server-side only: reads ANCHORBROWSER_API_KEY (+ MISTRAL_API_KEY).
  */
-import { assertSafePublicUrl, FirecrawlError } from "./firecrawl";
+import {
+  assertSafePublicUrl,
+  assertSafePublicUrlWithDns,
+  FirecrawlError,
+} from "./firecrawl";
 import { detectImageMagicMime } from "./image-magic";
 
 const ANCHOR_BASE_URL = "https://api.anchorbrowser.io";
@@ -167,10 +171,22 @@ async function captureAnchorScreenshot(
       );
     }
 
-    const resolvedHeader =
+    const rawResolved =
       response.headers.get("x-final-url") ??
       response.headers.get("x-resolved-url") ??
       undefined;
+    let resolvedHeader: string | undefined;
+    if (rawResolved) {
+      try {
+        resolvedHeader = assertSafePublicUrl(rawResolved, {
+          requireHttps: true,
+        }).toString();
+      } catch {
+        throw new AnchorBrowserError(
+          "Anchor Browser redirected to an unsafe or non-public URL."
+        );
+      }
+    }
 
     return { bytes, mimeType: detectedMime, resolvedUrl: resolvedHeader };
   } catch (error) {
@@ -294,7 +310,9 @@ export async function verifyProductListing(
 ): Promise<VerifyProductListingResult> {
   let safeUrl: string;
   try {
-    safeUrl = assertSafePublicUrl(productUrl, { requireHttps: true }).toString();
+    safeUrl = (
+      await assertSafePublicUrlWithDns(productUrl, { requireHttps: true })
+    ).toString();
   } catch (error) {
     if (error instanceof FirecrawlError) {
       throw new AnchorBrowserError(error.message);

@@ -66,7 +66,9 @@ function buildCsv(products: ProductDoc[], currency: CurrencyCode): string {
           kindLabel,
           p.tier,
           p.priceUsd.toFixed(2),
-          (p.priceUsd * rate).toFixed(2),
+          currency === "IDR" || currency === "JPY" || currency === "KRW"
+            ? String(Math.round(p.priceUsd * rate))
+            : (p.priceUsd * rate).toFixed(2),
           p.inStock === undefined ? "" : p.inStock ? "yes" : "no",
           p.productUrl,
         ];

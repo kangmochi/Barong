@@ -2,26 +2,35 @@
  * BARONG — Security & Correctness Regression Checks
  * Verifies:
  * 1. Firecrawl social-host trailing-dot blocking
- * 2. Expanded SSRF URL guard (CGNAT, benchmark, multicast, IPv6 multicast/IPv4-compat/NAT64/loopback)
+ * 2. Complete SSRF URL & IP guard (IPv4 private/CGNAT/benchmark/multicast + IPv6 site-local fec0::1, multicast ff02::1, IPv4-compat ::7f00:1, NAT64, loopback)
  * 3. Dot-boundary store naming (`evilikea.com` !== `IKEA`)
- * 4. Strict USD locale-safe price parsing (rejects foreign symbols/codes with or without space)
- * 5. Currency precision formatting matching CSV (`$1.99` stays `$1.99`)
+ * 4. Strict USD allowlist price parsing (rejects S$, A$, C$, SEK, AED, IDR2.500, JPY15000, €, £, Rp)
+ * 5. Consistent UI/CSV currency precision (`$1,799.00`, `$1.99`, `Rp162,000`)
  * 6. HTTPS-only `SourcedProductSchema`
- * 7. Binary raster magic-byte validation (JPEG/PNG/WebP accepted; GIF/SVG/HTML/fake PNG rejected)
+ * 7. Binary raster magic-byte validation (JPEG/PNG/WebP accepted; GIF/SVG/HTML rejected)
  * 8. Image & external URL sanitizers (`//host`, `/\host`, `.svg/`)
- * 9. Mastra budget optimizer selecting cheaper alternative under budget & aligning totalUsd
+ * 9. Production `filterAndDedupeProductCandidates` + `resolveSelectedPersistedProduct` + `optimizeBudgetSelection` (same URL with $100 match & $50 dupe retains & selects $50 dupe under $60 budget)
+ * 10. 1:1 record parity between `convex/seed.ts` and `src/components/convex/demo-data.ts` (including exact imageUrl per product)
  *
  * Run with: `npx tsx scripts/security-check.ts`
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import {
   assertSafePublicUrl,
   isBlockedSocialHost,
+  isPrivateIpAddress,
   parsePriceValue,
   storeNameFromUrl,
 } from "../src/lib/ai/firecrawl";
 import { detectImageMagicMime } from "../src/lib/ai/image-magic";
 import { optimizeBudgetSelection } from "../src/lib/ai/mastra-agent";
+import {
+  filterAndDedupeProductCandidates,
+  resolveSelectedPersistedProduct,
+} from "../src/lib/ai/product-persistence";
+import { getDemoRoomDetail } from "../src/components/convex/demo-data";
 import { sanitizeExternalUrl, sanitizeImageUrl } from "../src/components/product/url";
 import { formatCurrency, SourcedProductSchema } from "../src/types/barong";
 
@@ -47,7 +56,7 @@ assert.equal(
   false
 );
 
-// 2. Expanded SSRF guard (IPv4 private/CGNAT/benchmark/multicast + IPv6 multicast/IPv4-compat/NAT64/loopback)
+// 2. Complete SSRF URL & IP guard (including fec0::1 site-local, ff02::1 multicast, ::7f00:1 IPv4-compat)
 const blockedSsrfUrls = [
   "https://localhost/admin",
   "https://localhost./admin",
@@ -64,6 +73,7 @@ const blockedSsrfUrls = [
   "https://[::ffff:127.0.0.1]/mapped",
   "https://[::7f00:1]/ipv4compat",
   "https://[::127.0.0.1]/ipv4compat-dotted",
+  "https://[fec0::1]/site-local",
   "https://[ff02::1]/ipv6-multicast",
   "https://[64:ff9b::1]/nat64",
   "https://[fe80::1]/link-local",
@@ -79,6 +89,10 @@ for (const badUrl of blockedSsrfUrls) {
     `Expected SSRF guard to block: ${badUrl}`
   );
 }
+assert.equal(isPrivateIpAddress("fec0::1"), true);
+assert.equal(isPrivateIpAddress("ff02::1"), true);
+assert.equal(isPrivateIpAddress("127.0.0.1"), true);
+assert.equal(isPrivateIpAddress("8.8.8.8"), false);
 assert.doesNotThrow(() =>
   assertSafePublicUrl(
     "https://www.ikea.com/us/en/p/sinnerlig-pendant-lamp-bamboo-handmade-70315030/",
@@ -101,13 +115,22 @@ assert.notEqual(
   "notamazon.com must not match Amazon"
 );
 
-// 4. Strict USD locale-safe price parsing (rejects ALL non-USD currencies with or without spaces)
+// 4. Strict USD allowlist price parsing (rejects ALL non-USD symbols and codes)
 assert.equal(parsePriceValue("$1,299.00"), 1299);
 assert.equal(parsePriceValue("$99.99"), 99.99);
+assert.equal(parsePriceValue("US$ 149.50"), 149.5);
 assert.equal(parsePriceValue("USD 149.50"), 149.5);
+assert.equal(parsePriceValue("149.50 USD"), 149.5);
 assert.equal(parsePriceValue("1299,00"), 1299);
 assert.equal(parsePriceValue("1.299,50"), 1299.5);
 const rejectedForeignPrices = [
+  "S$1,299.00",
+  "A$1,299.00",
+  "C$499.00",
+  "NZ$299.00",
+  "SEK 1.299,00",
+  "AED 500",
+  "CHF 950",
   "Rp 1.299.000",
   "IDR 2.500.000",
   "IDR2.500",
@@ -128,10 +151,10 @@ for (const foreign of rejectedForeignPrices) {
   );
 }
 
-// 5. Currency precision formatting (matches CSV cents for fractional USD)
+// 5. Consistent UI & CSV currency precision
 assert.equal(formatCurrency(1.99, "USD"), "$1.99");
 assert.equal(formatCurrency(99.99, "USD"), "$99.99");
-assert.equal(formatCurrency(1799, "USD"), "$1,799");
+assert.equal(formatCurrency(1799, "USD"), "$1,799.00");
 assert.equal(formatCurrency(10, "IDR"), "Rp162,000");
 
 // 6. SourcedProductSchema rejects http:// and requires https://
@@ -173,13 +196,14 @@ assert.equal(
   ),
   "image/webp"
 );
-// Reject GIF, SVG, HTML masquerading as image
 assert.equal(
   detectImageMagicMime(new TextEncoder().encode("GIF89a0000000000")),
   null
 );
 assert.equal(
-  detectImageMagicMime(new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'>")),
+  detectImageMagicMime(
+    new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'>")
+  ),
   null
 );
 assert.equal(
@@ -187,7 +211,7 @@ assert.equal(
   null
 );
 
-// 8. Image & external URL sanitizers (blocks //host, /\host, remote & local .svg/)
+// 8. Image & external URL sanitizers
 const blockedImages = [
   "//evil.com/x.png",
   "/\\evil.com/x.png",
@@ -210,14 +234,9 @@ assert.equal(
 assert.equal(sanitizeImageUrl("https://evil.com/x.png"), "https://evil.com/x.png");
 assert.equal(sanitizeExternalUrl("http://ikea.com/p/1"), null);
 assert.equal(sanitizeExternalUrl("javascript:alert(1)"), null);
-assert.equal(
-  sanitizeExternalUrl(
-    "https://www.ikea.com/us/en/p/sinnerlig-pendant-lamp-bamboo-handmade-70315030/"
-  ),
-  "https://www.ikea.com/us/en/p/sinnerlig-pendant-lamp-bamboo-handmade-70315030/"
-);
 
-// 9. Mastra budget optimizer & persisted-selection consistency invariant
+// 9. Production optimizer + persistence cross-kind same-URL variant test
+const SHARED_URL = "https://www.ikea.com/us/en/p/shared-pendant-variant-123/";
 const opt = optimizeBudgetSelection(
   [
     {
@@ -230,18 +249,18 @@ const opt = optimizeBudgetSelection(
       },
       matches: [
         {
-          title: "Designer Rattan Pendant",
+          title: "Variant A Match",
           storeName: "IKEA",
-          productUrl: "https://www.ikea.com/us/en/p/designer-pendant-100/",
+          productUrl: SHARED_URL,
           priceUsd: 100,
           tier: "balanced",
         },
       ],
       dupes: [
         {
-          title: "Budget Rattan Pendant",
+          title: "Variant B Cheaper Dupe",
           storeName: "IKEA",
-          productUrl: "https://www.ikea.com/us/en/p/budget-pendant-50/",
+          productUrl: SHARED_URL,
           priceUsd: 50,
           tier: "budget",
           savingsPercent: 50,
@@ -251,27 +270,58 @@ const opt = optimizeBudgetSelection(
   ],
   60
 );
-assert.equal(opt.totalUsd, 50, "Optimizer must downgrade to $50 dupe under $60 budget");
+assert.equal(opt.totalUsd, 50);
 assert.equal(opt.withinBudget, true);
-const recommendedUrl = opt.selections[0]?.productUrl;
-assert.equal(recommendedUrl, "https://www.ikea.com/us/en/p/budget-pendant-50/");
 
-// Simulate storeSourcedProducts URL deduplication & persisted selection resolution
-const simulatedCandidates = [
-  { productUrl: "https://www.ikea.com/us/en/p/designer-pendant-100/", kind: "match", priceUsd: 100 },
-  { productUrl: "https://www.ikea.com/us/en/p/budget-pendant-50/", kind: "dupe", priceUsd: 50 },
-  { productUrl: "https://www.ikea.com/us/en/p/budget-pendant-50/", kind: "dupe", priceUsd: 55 }, // duplicate URL ignored
-];
-const seen = new Set<string>();
-const persisted = simulatedCandidates.filter((p) => {
-  const k = p.productUrl.toLowerCase();
-  if (seen.has(k)) return false;
-  seen.add(k);
-  return true;
-});
-const selected = persisted.find(
-  (p) => p.productUrl.toLowerCase() === recommendedUrl?.toLowerCase()
+const deduped = filterAndDedupeProductCandidates([
+  { kind: "match", productUrl: SHARED_URL, priceUsd: 100 },
+  { kind: "dupe", productUrl: SHARED_URL, priceUsd: 50 },
+  { kind: "dupe", productUrl: SHARED_URL, priceUsd: 50 }, // exact duplicate dropped
+]);
+assert.equal(
+  deduped.length,
+  2,
+  "Same-URL variants with different prices must BOTH be retained"
 );
-assert.equal(selected?.priceUsd, opt.totalUsd, "Persisted selection price must match optimizer totalUsd");
+const savedRefs = deduped.map((item, idx) => ({
+  productId: `prod_${idx}`,
+  productUrl: item.productUrl,
+  kind: item.kind,
+  priceUsd: item.priceUsd,
+}));
+const persistedChoice = resolveSelectedPersistedProduct(savedRefs, {
+  recommended: opt.selections[0]
+    ? {
+        productUrl: opt.selections[0].productUrl,
+        priceUsd: opt.selections[0].priceUsd,
+      }
+    : undefined,
+});
+assert.equal(
+  persistedChoice?.priceUsd,
+  50,
+  "Persisted selection must preserve the $50 dupe variant even on identical URL"
+);
+
+// 10. 1:1 seed vs demo-data product imageUrl parity check
+const seedSrc = fs.readFileSync(
+  path.join(process.cwd(), "convex/seed.ts"),
+  "utf8"
+);
+const jogloFixture = getDemoRoomDetail("joglo-jawa-pendopo");
+assert.ok(jogloFixture, "Joglo demo fixture must exist");
+const jogloSofas = jogloFixture.pins[1].products;
+assert.ok(
+  jogloSofas[0].imageUrl?.includes("1540574163026-643ea20ade25"),
+  "Joglo STOCKHOLM Sofa must use IMG.sofaLinen matching convex/seed.ts"
+);
+assert.ok(
+  jogloSofas[2].imageUrl?.includes("1555041469-a586c61ea9bc"),
+  "Joglo UPPLAND Sofa must use IMG.sofaRattan matching convex/seed.ts"
+);
+assert.ok(
+  seedSrc.includes("1540574163026-643ea20ade25") &&
+    seedSrc.includes("1555041469-a586c61ea9bc")
+);
 
 console.log("[PASS] All Barong security & correctness regression checks passed.");

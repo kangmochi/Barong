@@ -1,5 +1,6 @@
 "use client";
 
+import { useAccessToken, useAuth } from "@workos-inc/authkit-nextjs/components";
 import { Loader2, ScanLine, Sparkles } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -37,9 +38,21 @@ function generateRoomSlug(title: string): string {
  * sourcing vs staging mode, then create the room and land in the studio.
  * Wrapped in a Sentry span; degrades to a clear notice in preview mode.
  */
+function resolveConvexSiteUrl(): string | null {
+  const explicit = process.env.NEXT_PUBLIC_CONVEX_SITE_URL?.trim();
+  if (explicit) return explicit.replace(/\/+$/, "");
+  const cloud = process.env.NEXT_PUBLIC_CONVEX_URL?.trim();
+  if (cloud && cloud.includes(".convex.cloud")) {
+    return cloud.replace(".convex.cloud", ".convex.site").replace(/\/+$/, "");
+  }
+  return null;
+}
+
 export function NewRoomFlow() {
   const router = useRouter();
   const mutations = useBarongMutations();
+  const { user } = useAuth();
+  const { getAccessToken } = useAccessToken();
 
   const [file, setFile] = useState<File | null>(null);
   const [title, setTitle] = useState("");
@@ -78,30 +91,52 @@ export function NewRoomFlow() {
     setSubmitting(true);
     try {
       await traceBarong("barong.upload", "create-room", async () => {
-        // 1. Mint a server-owned upload session ticket + storage upload URL.
+        // 1. Upload through Convex's server-bound HTTP action (`/upload-room`),
+        // which verifies JPEG/PNG/WebP magic bytes & size BEFORE storing and
+        // cryptographically binds `storageId` to `uploadSessionId` on the server.
         const guestKey = getOrCreateGuestKey();
-        const { uploadUrl, uploadSessionId } = await mutations.generateUploadUrl({
-          guestKey,
-        });
-        const uploadResponse = await fetch(uploadUrl, {
+        const siteUrl = resolveConvexSiteUrl();
+        if (!siteUrl) {
+          throw new Error(
+            "Convex site URL is not configured for room photo uploads."
+          );
+        }
+        const uploadHeaders: Record<string, string> = {
+          "Content-Type": file.type,
+          "X-Guest-Key": guestKey,
+        };
+        if (user) {
+          try {
+            const token = await getAccessToken();
+            if (token) uploadHeaders.Authorization = `Bearer ${token}`;
+          } catch {
+            /* fall back to guestKey header if token unavailable */
+          }
+        }
+        const uploadResponse = await fetch(`${siteUrl}/upload-room`, {
           method: "POST",
-          headers: { "Content-Type": file.type },
+          headers: uploadHeaders,
           body: file,
         });
         if (!uploadResponse.ok) {
-          throw new Error(`Upload failed (HTTP ${uploadResponse.status}).`);
+          const errPayload = (await uploadResponse.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          throw new Error(
+            errPayload.error ?? `Upload failed (HTTP ${uploadResponse.status}).`
+          );
         }
-        const { storageId } = (await uploadResponse.json()) as {
-          storageId: string;
+        const { storageId, uploadSessionId } = (await uploadResponse.json()) as {
+          storageId: Id<"_storage">;
+          uploadSessionId: Id<"uploadSessions">;
         };
-        // 2. Create the room document bound to our uploadSessionId. The backend
-        // resolves the storage ID to a served imageUrl and returns `{ roomId, slug }`.
+        // 2. Create the room document bound to our server-verified uploadSessionId.
         const requestedSlug = generateRoomSlug(title.trim());
         const { roomId, slug: createdSlug } = await mutations.createRoom({
           title: title.trim(),
           slug: requestedSlug,
           mode,
-          imageStorageId: storageId as Id<"_storage">,
+          imageStorageId: storageId,
           uploadSessionId,
           guestOwnerKey: guestKey,
           currency,

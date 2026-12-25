@@ -7,6 +7,11 @@ import {
 } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
+import {
+  filterAndDedupeProductCandidates,
+  productVariantKey,
+  resolveSelectedPersistedProduct,
+} from "../src/lib/ai/product-persistence";
 
 const PIN_CATEGORIES = [
   "sofa",
@@ -517,7 +522,14 @@ export const storeSourcedProducts = internalMutation({
   args: {
     pinId: v.id("pins"),
     roomId: v.id("rooms"),
+    replaceAll: v.optional(v.boolean()),
     recommendedProductUrl: v.optional(v.string()),
+    recommendedProductKey: v.optional(
+      v.object({
+        productUrl: v.string(),
+        priceUsd: v.number(),
+      })
+    ),
     products: v.array(
       v.object({
         kind: v.union(v.literal("match"), v.literal("dupe")),
@@ -560,9 +572,10 @@ export const storeSourcedProducts = internalMutation({
       throw new Error("Pin does not belong to this room.");
     }
 
-    const keptSelected = pin.selectedProductId
-      ? await ctx.db.get("products", pin.selectedProductId)
-      : null;
+    const keptSelected =
+      !args.replaceAll && pin.selectedProductId
+        ? await ctx.db.get("products", pin.selectedProductId)
+        : null;
     const keepId =
       keptSelected && keptSelected.pinId === args.pinId
         ? keptSelected._id
@@ -602,9 +615,21 @@ export const storeSourcedProducts = internalMutation({
       }
     }
 
-    const seenUrls = new Set<string>(
-      keepId && keptSelected ? [keptSelected.productUrl.toLowerCase()] : []
+    const initialKeys =
+      keepId && keptSelected
+        ? [
+            productVariantKey(
+              keptSelected.kind,
+              keptSelected.productUrl,
+              keptSelected.priceUsd
+            ),
+          ]
+        : [];
+    const dedupedProducts = filterAndDedupeProductCandidates(
+      args.products,
+      initialKeys
     );
+
     const now = Date.now();
     const saved: Array<{
       productId: Id<"products">;
@@ -620,12 +645,7 @@ export const storeSourcedProducts = internalMutation({
         priceUsd: keptSelected.priceUsd,
       });
     }
-    for (const item of args.products) {
-      if (!Number.isFinite(item.priceUsd) || item.priceUsd <= 0) continue;
-      if (!item.productUrl.startsWith("https://")) continue;
-      const normalizedUrl = item.productUrl.slice(0, 1000).toLowerCase();
-      if (seenUrls.has(normalizedUrl)) continue;
-      seenUrls.add(normalizedUrl);
+    for (const item of dedupedProducts) {
       const doc: {
         pinId: Id<"pins">;
         roomId: Id<"rooms">;
@@ -675,22 +695,15 @@ export const storeSourcedProducts = internalMutation({
     }
 
     const productIds = saved.map((entry) => entry.productId);
-    // Respect Mastra budget-optimizer recommendation when provided so the
-    // persisted UI selection matches the workflow's optimized totalUsd.
-    const recommendedEntry = args.recommendedProductUrl
-      ? saved.find(
-          (entry) =>
-            entry.productUrl.toLowerCase() ===
-            args.recommendedProductUrl!.toLowerCase()
-        )
-      : undefined;
-
-    let selectedEntry =
-      recommendedEntry ??
-      (keepId ? saved.find((entry) => entry.productId === keepId) : undefined);
-    if (!selectedEntry && saved.length > 0) {
-      selectedEntry = saved.find((entry) => entry.kind === "match") ?? saved[0];
-    }
+    const recommended =
+      args.recommendedProductKey ??
+      (args.recommendedProductUrl
+        ? { productUrl: args.recommendedProductUrl }
+        : undefined);
+    const selectedEntry = resolveSelectedPersistedProduct(saved, {
+      recommended,
+      keptSelectedId: keepId,
+    });
 
     const selectedProductId = selectedEntry?.productId ?? null;
     const selectedPriceUsd = selectedEntry?.priceUsd ?? 0;

@@ -87,6 +87,19 @@ const WorkflowOutputSchema = z.object({
 export type SourcingWorkflowInput = z.input<typeof WorkflowInputSchema>;
 export type SourcingWorkflowOutput = z.infer<typeof WorkflowOutputSchema>;
 export type PinSourcing = z.infer<typeof PinSourcingSchema>;
+export interface SourcingWorkflowHooks {
+  onFirecrawlCall?: () => void;
+  cacheLookup?: (
+    item: VisionPinItem
+  ) => Promise<{ matches: SourcedProduct[]; dupes: DupeProduct[] } | null>;
+  cacheStore?: (
+    item: VisionPinItem,
+    payload: { matches: SourcedProduct[]; dupes: DupeProduct[] }
+  ) => Promise<void>;
+}
+
+let activeWorkflowHooks: SourcingWorkflowHooks | undefined;
+
 export type VerifiedProduct = z.infer<typeof VerifiedProductSchema>;
 
 /** Rank dupes by highest savings first, then by lowest price. */
@@ -281,30 +294,44 @@ const sourceAndRankStep = createStep({
       inputData.items,
       3,
       async (item) => {
+        const hooks = activeWorkflowHooks;
         let matches: SourcedProduct[] = [];
-        try {
-          matches = await sourceProductsForPin(item.searchQuery, {
-            limit: 4,
-            scrapeTop: 2,
-            maxResults: 6,
-          });
-        } catch {
-          matches = [];
-        }
-
         let dupes: DupeProduct[] = [];
-        const primary = pickPrimaryMatch(matches);
-        if (primary) {
+        const cached = hooks?.cacheLookup
+          ? await hooks.cacheLookup(item).catch(() => null)
+          : null;
+
+        if (cached) {
+          matches = cached.matches;
+          dupes = cached.dupes;
+        } else {
           try {
-            const rawDupes = await findCheaperDupes(
-              item.label,
-              primary.priceUsd,
-              item.styleNotes,
-              { limit: 4, maxResults: 4 }
-            );
-            dupes = rankDupesBySavings(rawDupes);
+            matches = await sourceProductsForPin(item.searchQuery, {
+              limit: 4,
+              scrapeTop: 2,
+              maxResults: 6,
+              onApiCall: hooks?.onFirecrawlCall,
+            });
           } catch {
-            dupes = [];
+            matches = [];
+          }
+
+          const primary = pickPrimaryMatch(matches);
+          if (primary) {
+            try {
+              const rawDupes = await findCheaperDupes(
+                item.label,
+                primary.priceUsd,
+                item.styleNotes,
+                { limit: 4, maxResults: 4, onApiCall: hooks?.onFirecrawlCall }
+              );
+              dupes = rankDupesBySavings(rawDupes);
+            } catch {
+              dupes = [];
+            }
+          }
+          if (hooks?.cacheStore && (matches.length > 0 || dupes.length > 0)) {
+            await hooks.cacheStore(item, { matches, dupes }).catch(() => {});
           }
         }
 
@@ -415,27 +442,34 @@ export const barongSourcingWorkflow = createWorkflow({
  * Run the full Mastra workflow end-to-end.
  */
 export async function runBarongSourcingWorkflow(
-  input: SourcingWorkflowInput
+  input: SourcingWorkflowInput,
+  hooks?: SourcingWorkflowHooks
 ): Promise<SourcingWorkflowOutput> {
   const parsed = WorkflowInputSchema.parse(input);
-  const run = await barongSourcingWorkflow.createRun();
-  const result = await run.start({ inputData: parsed });
-  if (result.status !== "success") {
-    let detail = `status=${result.status}`;
-    if ("error" in result && result.error) {
-      if (result.error instanceof Error) {
-        detail = result.error.message;
-      } else if (typeof result.error === "string") {
-        detail = result.error;
-      } else {
-        try {
-          detail = JSON.stringify(result.error);
-        } catch {
-          detail = String(result.error);
+  const previousHooks = activeWorkflowHooks;
+  activeWorkflowHooks = hooks;
+  try {
+    const run = await barongSourcingWorkflow.createRun();
+    const result = await run.start({ inputData: parsed });
+    if (result.status !== "success") {
+      let detail = `status=${result.status}`;
+      if ("error" in result && result.error) {
+        if (result.error instanceof Error) {
+          detail = result.error.message;
+        } else if (typeof result.error === "string") {
+          detail = result.error;
+        } else {
+          try {
+            detail = JSON.stringify(result.error);
+          } catch {
+            detail = String(result.error);
+          }
         }
       }
+      throw new Error(`Mastra sourcing workflow failed: ${detail}`);
     }
-    throw new Error(`Mastra sourcing workflow failed: ${detail}`);
+    return result.result;
+  } finally {
+    activeWorkflowHooks = previousHooks;
   }
-  return result.result;
 }

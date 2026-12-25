@@ -34,6 +34,7 @@ export function ProductCard({
   isSelected = false,
   isVerifying = false,
   voted = false,
+  voteCount = 0,
   actionsDisabled = false,
   onSelect,
   onVerify,
@@ -46,6 +47,7 @@ export function ProductCard({
   isSelected?: boolean;
   isVerifying?: boolean;
   voted?: boolean;
+  voteCount?: number;
   actionsDisabled?: boolean;
   onSelect?: (product: ProductDoc) => void;
   onVerify?: (product: ProductDoc) => void;
@@ -234,7 +236,7 @@ export function ProductCard({
           aria-pressed={voted}
           aria-label={voted ? "Remove vote" : "Vote for this product"}
           className={cn(
-            "ml-auto inline-flex h-8 w-8 items-center justify-center rounded-full border transition",
+            "ml-auto inline-flex h-8 min-w-8 items-center justify-center gap-1 rounded-full border px-2 text-xs font-medium transition",
             voted
               ? "border-[#b85d3b]/60 bg-[#b85d3b]/20 text-[#e08a6a]"
               : "border-white/15 text-white/50 hover:bg-white/10 hover:text-white"
@@ -244,6 +246,7 @@ export function ProductCard({
             className={cn("h-4 w-4", voted && "fill-current")}
             aria-hidden="true"
           />
+          {voteCount > 0 ? <span>{voteCount}</span> : null}
         </button>
       </div>
     </article>

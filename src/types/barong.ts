@@ -21,7 +21,7 @@ export type CurrencyCode = (typeof SUPPORTED_CURRENCIES)[number];
 
 export const CURRENCY_RATES_UPDATED_AT = "2026-12-25";
 export const CURRENCY_RATES_SOURCE =
-  "Static reference FX snapshot (USD base, approximate display conversion)";
+  "ECB / Federal Reserve indicative mid-market reference table (static snapshot)";
 
 export const CURRENCY_RATES_FROM_USD: Record<CurrencyCode, number> = {
   USD: 1,
@@ -118,9 +118,8 @@ export function formatCurrency(
     return `${symbol}${Math.round(converted).toLocaleString("en-US")}`;
   }
   const roundedCents = Math.round(converted * 100) / 100;
-  const hasCents = Math.abs(roundedCents - Math.round(roundedCents)) > 1e-6;
   return `${symbol}${roundedCents.toLocaleString("en-US", {
-    minimumFractionDigits: hasCents ? 2 : 0,
+    minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
 }

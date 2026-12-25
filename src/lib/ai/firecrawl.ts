@@ -5,6 +5,7 @@
  * The legacy `/v1/search` endpoint is deprecated (HTTP 410) and must not be used.
  * Server-side only: reads FIRECRAWL_API_KEY.
  */
+import { lookup } from "node:dns/promises";
 import {
   SourcedProductSchema,
   type ProductTier,
@@ -60,10 +61,16 @@ const PRIVATE_HOST_PATTERNS = [
   /^\[?2001:db8:/i, // IPv6 documentation prefix
   /^\[?fc[0-9a-f]{2}:/i, // IPv6 unique local
   /^\[?fd[0-9a-f]{2}:/i,
-  /^\[?fe[89ab][0-9a-f]:/i, // IPv6 link-local
+  /^\[?fe[89a-f][0-9a-f]:/i, // IPv6 link-local (fe80::/10) + site-local (fec0::/10)
   /^\[?ff[0-9a-f]{2}:/i, // IPv6 multicast (e.g. [ff02::1])
   /^metadata\.google\.internal$/i,
 ];
+
+export function isPrivateIpAddress(ip: string): boolean {
+  const normalized = ip.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!normalized) return true;
+  return PRIVATE_HOST_PATTERNS.some((pattern) => pattern.test(normalized));
+}
 
 export class FirecrawlError extends Error {
   readonly status?: number;
@@ -196,6 +203,40 @@ export function assertSafePublicUrl(
   return parsed;
 }
 
+/**
+ * Full server-side SSRF guard: validates URL syntax AND resolves DNS records
+ * to confirm every A/AAAA target address is a public IP.
+ */
+export async function assertSafePublicUrlWithDns(
+  rawUrl: string,
+  options?: { requireHttps?: boolean }
+): Promise<URL> {
+  const parsed = assertSafePublicUrl(rawUrl, options);
+  const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  const isLiteralIp =
+    hostname.startsWith("[") || /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname);
+  if (isLiteralIp) {
+    return parsed;
+  }
+  let records: Array<{ address: string }>;
+  try {
+    records = await lookup(hostname, { all: true, verbatim: true });
+  } catch {
+    throw new FirecrawlError(`Could not resolve public host: ${hostname}`);
+  }
+  if (!records || records.length === 0) {
+    throw new FirecrawlError(`Host has no DNS records: ${hostname}`);
+  }
+  for (const record of records) {
+    if (isPrivateIpAddress(record.address)) {
+      throw new FirecrawlError(
+        `Blocked host resolving to private address: ${hostname}`
+      );
+    }
+  }
+  return parsed;
+}
+
 function getFirecrawlApiKey(): string {
   const key = process.env.FIRECRAWL_API_KEY?.trim();
   if (!key) {
@@ -309,22 +350,23 @@ export function parsePriceValue(value: unknown): number | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (!trimmed) return undefined;
-  // Strictly reject ANY non-USD currency code or symbol (with or without
-  // whitespace, e.g. "IDR2.500", "JPY15000", "€1.299,00", "£1,299.00",
-  // "Rp 1.299.000") so foreign-currency amounts are never saved as USD.
-  if (
-    /(?:^|[^a-z])(rp|idr|jpy|krw|vnd|eur|gbp|aud|cad|sgd|nzd|hkd|cny|rmb|inr|thb|myr|php|mxn|brl|chf)(?=$|[^a-z])|[€£¥₩₹฿₫]/i.test(
-      trimmed
-    )
-  ) {
+
+  // Strict USD allowlist: only plain numeric strings or explicit USD / US$ / $
+  // prefixes/suffixes are accepted. Any other currency symbol (S$, A$, C$, €,
+  // £, ¥, ₩, etc.) or alphabetic currency code (SEK, AED, IDR, JPY, EUR, GBP,
+  // CAD, etc.) is rejected so foreign amounts are never stored as USD.
+  const withoutUsd = trimmed
+    .replace(/^(?:USD\s*\$?|US\s*\$|\$)\s*/i, "")
+    .replace(/\s*(?:USD)$/i, "")
+    .trim();
+
+  // Reject if any letters or currency symbols remain (e.g. "S$1,299", "A$500",
+  // "SEK 1.299,00", "AED 500", "IDR2.500", "€1.299,00", "£1,299.00").
+  if (!/^\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?$|^\d+(?:[.,]\d{1,2})?$/.test(withoutUsd)) {
     return undefined;
   }
 
-  const numToken = /(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)/.exec(
-    trimmed
-  );
-  if (!numToken) return undefined;
-  let normalized = numToken[1];
+  let normalized = withoutUsd;
   const hasComma = normalized.includes(",");
   const hasDot = normalized.includes(".");
 
@@ -639,9 +681,9 @@ export async function scrapeProductPage(
   tierHint?: ProductTier,
   onApiCall?: () => void
 ): Promise<SourcedProduct | null> {
-  const safeUrl = assertSafePublicUrl(productUrl, {
-    requireHttps: true,
-  }).toString();
+  const safeUrl = (
+    await assertSafePublicUrlWithDns(productUrl, { requireHttps: true })
+  ).toString();
   const response = await firecrawlPost<FirecrawlScrapeApiResponse>(
     "/v2/scrape",
     {

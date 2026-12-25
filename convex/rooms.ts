@@ -177,6 +177,8 @@ export const createRoom = mutation({
     ctx,
     args
   ): Promise<{ roomId: Id<"rooms">; slug: string }> => {
+    // 1. Validate ALL caller inputs BEFORE consuming any rate-limit quota so
+    // malformed requests cannot burn actor or global guest budgets.
     const identity = await ctx.auth.getUserIdentity();
     const guestOwnerKey = args.guestOwnerKey?.trim();
     if (!identity && (!guestOwnerKey || !GUEST_KEY_RE.test(guestOwnerKey))) {
@@ -185,8 +187,102 @@ export const createRoom = mutation({
       );
     }
 
-    // Rate-limit ALL room creation paths (including normal storage uploads)
-    // using per-actor buckets plus a high global safety ceiling for guests.
+    const title = args.title.replace(/\s+/g, " ").trim();
+    if (title.length < 2 || title.length > 120) {
+      throw new Error("Room title must be between 2 and 120 characters.");
+    }
+
+    const budgetLimitUsd = validateBudget(args.budgetLimitUsd);
+    const now = Date.now();
+
+    const ALLOWED_STORAGE_MIME = new Set([
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+    ]);
+    const MAX_STORAGE_BYTES = 10 * 1024 * 1024;
+
+    let imageUrl = args.imageUrl?.trim() ?? "";
+    let verifiedUploadSessionId: Id<"uploadSessions"> | undefined;
+
+    if (args.imageStorageId) {
+      // Prove exact server-bound ownership: `uploadSession.storageId` MUST
+      // strictly equal `args.imageStorageId` (bound by `POST /upload-room`
+      // on the server). `createRoom` NEVER deletes unowned storage blobs.
+      if (!args.uploadSessionId) {
+        throw new Error(
+          "An active uploadSessionId from /upload-room is required."
+        );
+      }
+      const uploadSession = await ctx.db.get(
+        "uploadSessions",
+        args.uploadSessionId
+      );
+      if (
+        !uploadSession ||
+        uploadSession.consumed ||
+        uploadSession.expiresAt < now ||
+        uploadSession.storageId !== args.imageStorageId
+      ) {
+        throw new Error(
+          "Upload session is invalid, expired, or does not match this uploaded image."
+        );
+      }
+      const ownsSession = identity
+        ? uploadSession.ownerSubject === identity.subject ||
+          Boolean(guestOwnerKey && uploadSession.guestOwnerKey === guestOwnerKey)
+        : Boolean(guestOwnerKey && uploadSession.guestOwnerKey === guestOwnerKey);
+      if (!ownsSession) {
+        throw new Error("Not authorized to claim this upload session.");
+      }
+
+      // Enforce 1-to-1 storageId uniqueness on rooms.
+      const existingRoomForBlob = await ctx.db
+        .query("rooms")
+        .withIndex("by_image_storage", (q) =>
+          q.eq("imageStorageId", args.imageStorageId)
+        )
+        .first();
+      if (existingRoomForBlob) {
+        throw new Error("This uploaded image is already attached to a room.");
+      }
+
+      const meta = await ctx.db.system.get(args.imageStorageId);
+      if (!meta) {
+        throw new Error("Uploaded image not found in storage.");
+      }
+      const ct = (meta.contentType ?? "").toLowerCase().split(";")[0].trim();
+      if (!ALLOWED_STORAGE_MIME.has(ct) || meta.size > MAX_STORAGE_BYTES) {
+        throw new Error(
+          "Uploaded room photo must be JPG, PNG, or WebP and at most 10 MB."
+        );
+      }
+      verifiedUploadSessionId = uploadSession._id;
+      imageUrl = (await ctx.storage.getUrl(args.imageStorageId)) ?? "";
+    } else if (imageUrl) {
+      const isAllowedLocal =
+        /^\/images\/[a-z0-9._-]+\.(jpg|jpeg|png|webp)$/i.test(imageUrl);
+      let isAllowedHttps = false;
+      try {
+        const parsed = new URL(imageUrl);
+        isAllowedHttps =
+          parsed.protocol === "https:" &&
+          parsed.hostname.includes(".") &&
+          !/\.svg(\/|$)/i.test(parsed.pathname);
+      } catch {
+        isAllowedHttps = false;
+      }
+      if (!isAllowedLocal && !isAllowedHttps) {
+        throw new Error(
+          "Room imageUrl must be a valid https:// raster URL or bundled /images/* asset."
+        );
+      }
+    }
+    if (!imageUrl) {
+      throw new Error("A room image is required (imageStorageId or imageUrl).");
+    }
+
+    // 2. Rate-limit ALL validated room creation paths (including storage uploads).
     const rlWindow = 60 * 60 * 1000;
     const rlBuckets: Array<{
       userKey: string;
@@ -217,107 +313,6 @@ export const createRoom = mutation({
           },
         ];
     await consumeMutationRateLimit(ctx, rlBuckets, "Room creation");
-
-    const title = args.title.replace(/\s+/g, " ").trim();
-    if (title.length < 2 || title.length > 120) {
-      throw new Error("Room title must be between 2 and 120 characters.");
-    }
-
-    const budgetLimitUsd = validateBudget(args.budgetLimitUsd);
-    const now = Date.now();
-
-    const ALLOWED_STORAGE_MIME = new Set([
-      "image/jpeg",
-      "image/png",
-      "image/webp",
-    ]);
-    const MAX_STORAGE_BYTES = 10 * 1024 * 1024;
-
-    let imageUrl = args.imageUrl?.trim() ?? "";
-    let verifiedUploadSessionId: Id<"uploadSessions"> | undefined;
-
-    if (args.imageStorageId) {
-      // 1. Prove upload ownership via server-minted uploadSession ticket BEFORE
-      // ever inspecting, claiming, or cleaning up the storage object.
-      if (!args.uploadSessionId) {
-        throw new Error(
-          "An active uploadSessionId from generateUploadUrl is required."
-        );
-      }
-      const uploadSession = await ctx.db.get(
-        "uploadSessions",
-        args.uploadSessionId
-      );
-      if (!uploadSession || uploadSession.consumed || uploadSession.expiresAt < now) {
-        throw new Error("Upload session is invalid or expired. Please re-upload.");
-      }
-      const ownsSession = identity
-        ? uploadSession.ownerSubject === identity.subject ||
-          Boolean(guestOwnerKey && uploadSession.guestOwnerKey === guestOwnerKey)
-        : Boolean(guestOwnerKey && uploadSession.guestOwnerKey === guestOwnerKey);
-      if (!ownsSession) {
-        throw new Error("Not authorized to claim this upload session.");
-      }
-
-      // 2. Enforce 1-to-1 storageId uniqueness: never reuse or touch a blob
-      // already attached to any room or previous upload session.
-      const existingRoomForBlob = await ctx.db
-        .query("rooms")
-        .withIndex("by_image_storage", (q) =>
-          q.eq("imageStorageId", args.imageStorageId)
-        )
-        .first();
-      const existingSessionForBlob = await ctx.db
-        .query("uploadSessions")
-        .withIndex("by_storage", (q) => q.eq("storageId", args.imageStorageId))
-        .first();
-      if (existingRoomForBlob || existingSessionForBlob) {
-        throw new Error("This uploaded image is already attached to a room.");
-      }
-
-      // 3. Verify blob exists and was uploaded after this session ticket was issued.
-      const meta = await ctx.db.system.get(args.imageStorageId);
-      if (!meta || meta._creationTime < uploadSession.createdAt - 5_000) {
-        throw new Error("Uploaded image not found for this upload session.");
-      }
-
-      const ct = (meta.contentType ?? "").toLowerCase().split(";")[0].trim();
-      if (!ALLOWED_STORAGE_MIME.has(ct) || meta.size > MAX_STORAGE_BYTES) {
-        // Safe to delete ONLY now: ownership, unreferenced status, and
-        // post-ticket creation timestamp have all been verified.
-        await ctx.db.patch("uploadSessions", uploadSession._id, {
-          consumed: true,
-          storageId: args.imageStorageId,
-        });
-        await ctx.storage.delete(args.imageStorageId);
-        throw new Error(
-          "Uploaded room photo must be JPG, PNG, or WebP and at most 10 MB."
-        );
-      }
-      verifiedUploadSessionId = uploadSession._id;
-      imageUrl = (await ctx.storage.getUrl(args.imageStorageId)) ?? "";
-    } else if (imageUrl) {
-      const isAllowedLocal =
-        /^\/images\/[a-z0-9._-]+\.(jpg|jpeg|png|webp)$/i.test(imageUrl);
-      let isAllowedHttps = false;
-      try {
-        const parsed = new URL(imageUrl);
-        isAllowedHttps =
-          parsed.protocol === "https:" &&
-          parsed.hostname.includes(".") &&
-          !/\.svg(\/|$)/i.test(parsed.pathname);
-      } catch {
-        isAllowedHttps = false;
-      }
-      if (!isAllowedLocal && !isAllowedHttps) {
-        throw new Error(
-          "Room imageUrl must be a valid https:// raster URL or bundled /images/* asset."
-        );
-      }
-    }
-    if (!imageUrl) {
-      throw new Error("A room image is required (imageStorageId or imageUrl).");
-    }
 
     const baseSlug = slugify(args.slug?.trim() || title);
     let slug = baseSlug;
@@ -501,6 +496,64 @@ export const updateRoomSettings = mutation({
 
     await ctx.db.patch("rooms", args.roomId, patch);
     return args.roomId;
+  },
+});
+
+/**
+ * Internal: bind a server-stored upload blob to its owner in `uploadSessions`.
+ */
+export const recordServerUpload = internalMutation({
+  args: {
+    storageId: v.id("_storage"),
+    ownerSubject: v.optional(v.string()),
+    guestOwnerKey: v.optional(v.string()),
+  },
+  handler: async (ctx, args): Promise<Id<"uploadSessions">> => {
+    const now = Date.now();
+    return await ctx.db.insert("uploadSessions", {
+      storageId: args.storageId,
+      ...(args.ownerSubject ? { ownerSubject: args.ownerSubject } : {}),
+      ...(args.guestOwnerKey
+        ? { guestOwnerKey: args.guestOwnerKey.slice(0, 160) }
+        : {}),
+      consumed: false,
+      createdAt: now,
+      expiresAt: now + 15 * 60 * 1000,
+    });
+  },
+});
+
+/**
+ * Internal cron: clean up expired, unconsumed uploadSessions and orphaned blobs.
+ */
+export const cleanupExpiredUploads = internalMutation({
+  args: {},
+  handler: async (ctx): Promise<{ cleaned: number }> => {
+    const now = Date.now();
+    let cleaned = 0;
+    while (true) {
+      const expired = await ctx.db
+        .query("uploadSessions")
+        .withIndex("by_expires", (q) => q.lt("expiresAt", now))
+        .take(100);
+      if (expired.length === 0) break;
+      for (const session of expired) {
+        if (!session.consumed && session.storageId) {
+          const attachedRoom = await ctx.db
+            .query("rooms")
+            .withIndex("by_image_storage", (q) =>
+              q.eq("imageStorageId", session.storageId)
+            )
+            .first();
+          if (!attachedRoom) {
+            await ctx.storage.delete(session.storageId).catch(() => {});
+          }
+        }
+        await ctx.db.delete("uploadSessions", session._id);
+        cleaned += 1;
+      }
+    }
+    return { cleaned };
   },
 });
 

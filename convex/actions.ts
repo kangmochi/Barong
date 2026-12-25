@@ -29,8 +29,10 @@ const RATE_LIMITS = {
 
 type RateAction = keyof typeof RATE_LIMITS;
 const SOURCING_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-const FIRECRAWL_CALLS_PER_PIN = 4;
 const MAX_WORKFLOW_PINS = 6;
+// Convex Node actions cap total arguments at 5 MiB; cap direct inline base64
+// below 4 MiB (~3 MiB decoded). Full 10 MiB photos use Convex File Storage.
+const MAX_DIRECT_ACTION_BASE64_CHARS = 4 * 1024 * 1024;
 
 /**
  * Per-actor rate-limit key: signed-in subject, or per-browser guest actor key
@@ -228,6 +230,11 @@ async function resolveRoomImage(
 ): Promise<{ base64: string; mimeType: string }> {
   const provided = imageBase64?.trim();
   if (provided) {
+    if (provided.length > MAX_DIRECT_ACTION_BASE64_CHARS) {
+      throw new Error(
+        "Direct inline imageBase64 exceeds the 4 MB action argument limit. Upload via Convex storage for larger photos."
+      );
+    }
     return {
       base64: provided,
       mimeType: mimeType?.trim() || "image/jpeg",
@@ -570,9 +577,28 @@ export const sourcePin = internalAction({
       }
 
       // Only consume Firecrawl quota on cache misses, metered by actual HTTP calls made.
+      // Enforce BOTH actor bucket AND global ceiling for non-signed-in keys so
+      // rotating guest keys cannot bypass total spend limits on progressive sourcing.
       if (!payload) {
+        const isGuestBucket =
+          userKey.startsWith("guest") || userKey.startsWith("room:");
         try {
           await enforceRateLimit(ctx, userKey, "firecrawl_search", 1);
+          if (isGuestBucket && userKey !== "guest:global_ceiling") {
+            const ceilingRes = await ctx.runMutation(
+              internal.rateLimits.consumeRateLimit,
+              {
+                userKey: "guest:global_ceiling",
+                action: "firecrawl_search",
+                limit: RATE_LIMITS.firecrawl_search.limit * 5,
+                windowMs: RATE_LIMITS.firecrawl_search.windowMs,
+                cost: 1,
+              }
+            );
+            if (!ceilingRes.allowed) {
+              throw new Error("Global Firecrawl rate limit reached.");
+            }
+          }
         } catch {
           await ctx.runMutation(internal.pins.setPinStatus, {
             pinId: args.pinId,
@@ -613,17 +639,22 @@ export const sourcePin = internalAction({
             dupes = [];
           }
         }
-        // Record remaining actual calls beyond the 1 pre-checked unit.
+        // Unconditionally record remaining actual API calls (never silently dropped).
         if (actualCalls > 1) {
-          await ctx
-            .runMutation(internal.rateLimits.consumeRateLimit, {
-              userKey: userKey.slice(0, 200),
+          await ctx.runMutation(internal.rateLimits.recordRateLimitUsage, {
+            userKey: userKey.slice(0, 200),
+            action: "firecrawl_search",
+            windowMs: RATE_LIMITS.firecrawl_search.windowMs,
+            cost: actualCalls - 1,
+          });
+          if (isGuestBucket && userKey !== "guest:global_ceiling") {
+            await ctx.runMutation(internal.rateLimits.recordRateLimitUsage, {
+              userKey: "guest:global_ceiling",
               action: "firecrawl_search",
-              limit: RATE_LIMITS.firecrawl_search.limit,
               windowMs: RATE_LIMITS.firecrawl_search.windowMs,
               cost: actualCalls - 1,
-            })
-            .catch(() => {});
+            });
+          }
         }
         payload = { matches, dupes };
         await ctx.runMutation(internal.cache.setScrapeCache, {
@@ -903,9 +934,9 @@ export const runMastraSourcing = action({
       Math.max(1, Number.isFinite(requestedPins) ? requestedPins : 4)
     );
 
-    // Charge for the whole workflow up front: 1 vision scan, and Firecrawl
-    // calls for every pin (sourcing + dupes + deep scrapes).
-    await enforceActorAndGlobalRateLimit(
+    // Pre-check 1 vision scan and 1 Firecrawl unit; additional actual Firecrawl
+    // calls (after 24h scrapeCache hits) are recorded unconditionally below.
+    const actorKey = await enforceActorAndGlobalRateLimit(
       ctx,
       identity?.subject,
       args.guestKey,
@@ -916,7 +947,7 @@ export const runMastraSourcing = action({
       identity?.subject,
       args.guestKey,
       "firecrawl_search",
-      maxPins * FIRECRAWL_CALLS_PER_PIN
+      1
     );
     if (args.verifyLive) {
       await enforceActorAndGlobalRateLimit(
@@ -932,6 +963,7 @@ export const runMastraSourcing = action({
       scanStatus: "scanning",
     });
 
+    let actualFirecrawlCalls = 0;
     try {
       const image = await resolveRoomImage(
         ctx,
@@ -939,17 +971,81 @@ export const runMastraSourcing = action({
         args.imageBase64,
         args.mimeType
       );
-      const output: SourcingWorkflowOutput = await runBarongSourcingWorkflow({
-        imageBase64: image.base64,
-        mimeType: image.mimeType,
-        maxPins,
-        ...(args.budgetLimitUsd !== undefined
-          ? { budgetLimitUsd: args.budgetLimitUsd }
-          : {}),
-        ...(args.verifyLive !== undefined
-          ? { verifyLive: args.verifyLive }
-          : {}),
-      });
+      const output: SourcingWorkflowOutput = await runBarongSourcingWorkflow(
+        {
+          imageBase64: image.base64,
+          mimeType: image.mimeType,
+          maxPins,
+          ...(args.budgetLimitUsd !== undefined
+            ? { budgetLimitUsd: args.budgetLimitUsd }
+            : {}),
+          ...(args.verifyLive !== undefined
+            ? { verifyLive: args.verifyLive }
+            : {}),
+        },
+        {
+          onFirecrawlCall: () => {
+            actualFirecrawlCalls += 1;
+          },
+          cacheLookup: async (item) => {
+            const cacheKey = buildSourcingCacheKey({
+              searchQuery: item.searchQuery,
+              label: item.label,
+              category: item.category,
+              styleNotes: item.styleNotes,
+            });
+            const cached = await ctx.runQuery(internal.cache.getScrapeCache, {
+              cacheKey,
+              now: Date.now(),
+            });
+            if (!cached) return null;
+            try {
+              const parsed = JSON.parse(cached.resultsJson) as {
+                matches?: SourcedProduct[];
+                dupes?: DupeProduct[];
+              };
+              if (Array.isArray(parsed.matches) && Array.isArray(parsed.dupes)) {
+                return { matches: parsed.matches, dupes: parsed.dupes };
+              }
+            } catch {
+              return null;
+            }
+            return null;
+          },
+          cacheStore: async (item, payload) => {
+            const cacheKey = buildSourcingCacheKey({
+              searchQuery: item.searchQuery,
+              label: item.label,
+              category: item.category,
+              styleNotes: item.styleNotes,
+            });
+            await ctx.runMutation(internal.cache.setScrapeCache, {
+              cacheKey,
+              query: item.searchQuery,
+              resultsJson: JSON.stringify(payload),
+              ttlMs: SOURCING_CACHE_TTL_MS,
+            });
+          },
+        }
+      );
+
+      // Record remaining actual Firecrawl calls beyond the 1 pre-checked unit.
+      if (actualFirecrawlCalls > 1) {
+        await ctx.runMutation(internal.rateLimits.recordRateLimitUsage, {
+          userKey: actorKey.slice(0, 200),
+          action: "firecrawl_search",
+          windowMs: RATE_LIMITS.firecrawl_search.windowMs,
+          cost: actualFirecrawlCalls - 1,
+        });
+        if (!identity?.subject && actorKey !== "guest:global_ceiling") {
+          await ctx.runMutation(internal.rateLimits.recordRateLimitUsage, {
+            userKey: "guest:global_ceiling",
+            action: "firecrawl_search",
+            windowMs: RATE_LIMITS.firecrawl_search.windowMs,
+            cost: actualFirecrawlCalls - 1,
+          });
+        }
+      }
 
       const pinPayload = output.pins.map((pin) => ({
         label: pin.item.label,
@@ -1002,8 +1098,15 @@ export const runMastraSourcing = action({
         } = await ctx.runMutation(internal.pins.storeSourcedProducts, {
           pinId,
           roomId: args.roomId,
-          ...(pin.recommended?.productUrl
-            ? { recommendedProductUrl: pin.recommended.productUrl }
+          replaceAll: true,
+          ...(pin.recommended
+            ? {
+                recommendedProductUrl: pin.recommended.productUrl,
+                recommendedProductKey: {
+                  productUrl: pin.recommended.productUrl,
+                  priceUsd: pin.recommended.priceUsd,
+                },
+              }
             : {}),
           products,
         });

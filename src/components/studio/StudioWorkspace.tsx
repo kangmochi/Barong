@@ -829,6 +829,7 @@ export function StudioWorkspace({
             }
             verifyingProductId={verifying?.product._id ?? null}
             votedProductIds={votedProductIds}
+            voteCounts={liveVoteSummary.counts}
             onSelectProduct={handleSelectProduct}
             onVerify={handleVerify}
             onVote={handleVote}

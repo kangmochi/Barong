@@ -87,6 +87,7 @@ export default defineSchema({
     // Optional Anchor Browser live verification metadata
     verifiedAt: v.optional(v.number()),
     verifiedScreenshotUrl: v.optional(v.string()),
+    voteCount: v.optional(v.number()),
     createdAt: v.number(),
   })
     .index("by_pin", ["pinId"])
@@ -126,7 +127,8 @@ export default defineSchema({
   })
     .index("by_room", ["roomId"])
     .index("by_product", ["productId"])
-    .index("by_product_voter", ["productId", "voterKey"]),
+    .index("by_product_voter", ["productId", "voterKey"])
+    .index("by_room_voter", ["roomId", "voterKey"]),
 
   // 6. Firecrawl Scrape/Search Cache (saves credits & speeds up repeat queries)
   scrapeCache: defineTable({
@@ -153,7 +155,7 @@ export default defineSchema({
     count: v.number(),
   }).index("by_user_action", ["userKey", "action"]),
 
-  // 8. Server-minted Upload Ownership Sessions (prevents unowned storage deletion & reuse)
+  // 8. Server-minted Upload Ownership Sessions (cryptographically bound to storageId via HTTP upload)
   uploadSessions: defineTable({
     ownerSubject: v.optional(v.string()),
     guestOwnerKey: v.optional(v.string()),
@@ -162,5 +164,7 @@ export default defineSchema({
     roomId: v.optional(v.id("rooms")),
     expiresAt: v.number(),
     createdAt: v.number(),
-  }).index("by_storage", ["storageId"]),
+  })
+    .index("by_storage", ["storageId"])
+    .index("by_expires", ["expiresAt"]),
 });

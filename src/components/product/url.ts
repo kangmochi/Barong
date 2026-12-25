@@ -1,7 +1,7 @@
 /**
  * URL sanitizer for external store links (Firecrawl / Anchor Browser sourced).
  *
- * Security rule (see docs/HANDOFF_MISTRAL.md §3): only `https://` URLs may be
+ * Security rule: only `https://` URLs may be
  * rendered as links. Anything else (http, javascript:, data:, protocol-relative
  * //evil.com, malformed) is rejected and the UI renders a disabled state
  * instead. All external anchors must also use target="_blank" with

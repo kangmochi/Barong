@@ -2,14 +2,12 @@ import { api } from "@convex/_generated/api";
 import type { Doc, Id } from "@convex/_generated/dataModel";
 
 /**
- * BARONG — Convex function references used by the Mistral frontend.
+ * BARONG — Typed Convex function references and composed view-model types.
  *
- * References come from the generated `convex/_generated/api` (owned by Hermes /
- * Mandor — imported read-only here), so every call site is typed exactly
- * against the validators in `convex/*.ts`. Composed view-model types used by
- * the UI live here as well.
+ * References come from the generated `convex/_generated/api`, so every call
+ * site is typed directly against the validators in `convex/*.ts`.
  *
- * Backend map (see docs/HANDOFF_HERMES.md):
+ * Backend surface:
  * - rooms:  listDemoRooms, listMyRooms ({ rooms, nextCursor, isDone }), getRoomBySlug,
  *           createRoom (returns { roomId, slug }), updateRoomSettings
  *           (uploads go through server-bound HTTP POST /upload-room)
@@ -18,8 +16,8 @@ import type { Doc, Id } from "@convex/_generated/dataModel";
  * - votes:  toggleVote, listRoomVotes
  * - actions: scanRoom (room rescan), scanPoint (point-to-scan at x/y),
  *           runMastraSourcing (full Mastra pipeline re-run),
- *           verifyProductLive (Anchor Browser; args: productId only)
- * - seed:   seedDemoRooms
+ *           sourceAlternativesForPin, verifyProductLive (Anchor Browser)
+ * - seed:   seedDemoRooms (internalMutation)
  */
 
 export type RoomDoc = Doc<"rooms">;

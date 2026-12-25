@@ -3,7 +3,7 @@ import { AlertTriangle, PackageSearch } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 
 /**
- * Empty & error states (Mistral 5 Nano polish task). Use `tone="error"` for
+ * Reusable empty & error states. Use `tone="error"` for
  * failures, default tone for genuinely empty collections.
  */
 export function EmptyState({

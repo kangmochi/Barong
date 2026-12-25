@@ -7,7 +7,7 @@ Inspired by authentic Indonesian traditional architecture (**Bale Bali** & **Jog
 
 ## Build Break Partner Stack (6 Partners)
 - **Convex** — Realtime database, File Storage, scheduled sourcing actions, collaborative voting, 24h scrape cache, and server-side rate limits.
-- **WorkOS AuthKit** — Soft Auth (guests explore Demo Rooms freely; 1-click sign-in unlocks saved rooms, Convex JWT identity, and collaboration).
+- **WorkOS AuthKit** — Soft Auth (guests explore Demo Rooms freely; 1-click sign-in unlocks personal **My Rooms** at `/studio/mine`, Convex JWT identity with strict forced refresh, and owner-locked room settings).
 - **Firecrawl v2** — Live store search (`/v2/search`) and structured extraction (`/v2/scrape`) across IKEA, Wayfair, Target, West Elm, and more, with SSRF protection.
 - **Mastra (`@mastra/core`)** — Multi-step sourcing & cheaper-dupe budget optimization workflow.
 - **Anchor Browser** — Cloud browser live verification for JS-heavy store pages (real-time price, stock status, and live page screenshot proof).

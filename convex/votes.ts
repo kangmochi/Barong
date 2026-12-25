@@ -1,6 +1,8 @@
 import { v } from "convex/values";
-import { mutation, query } from "./_generated/server";
+import { internalMutation, mutation, query } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
+
+const GUEST_TOKEN_RE = /^gst_[a-f0-9]{32}$/;
 
 function canViewRoom(room: Doc<"rooms">, subject?: string): boolean {
   if (room.isDemo || room.isPublic) return true;
@@ -41,10 +43,22 @@ export const toggleVote = mutation({
     const voterKey = identity?.subject
       ? identity.subject.slice(0, 160)
       : (args.voterKey?.trim() ?? "").slice(0, 128);
-    if (!identity && !/^[a-zA-Z0-9_-]{16,128}$/.test(voterKey)) {
-      throw new Error(
-        "A valid guest session key or WorkOS sign-in is required to vote."
-      );
+    const now = Date.now();
+    if (!identity) {
+      if (!GUEST_TOKEN_RE.test(voterKey)) {
+        throw new Error(
+          "A server-issued guest session or WorkOS sign-in is required to vote."
+        );
+      }
+      const guestSession = await ctx.db
+        .query("guestSessions")
+        .withIndex("by_token", (q) => q.eq("token", voterKey))
+        .first();
+      if (!guestSession || guestSession.expiresAt < now) {
+        throw new Error(
+          "Guest session is invalid or expired. Please refresh to vote."
+        );
+      }
     }
 
     const product = await ctx.db.get("products", args.productId);
@@ -52,10 +66,8 @@ export const toggleVote = mutation({
       throw new Error("Product does not belong to this room.");
     }
 
-    // Server-side rate limit against vote stuffing (checked AFTER validating product).
-    // Signed-in users get a personal bucket; guests are bounded both per-actor
-    // AND per-room so one abusive actor cannot exhaust voting for other rooms.
-    const now = Date.now();
+    // Server-side rate limit against vote stuffing (checked AFTER validating
+    // server-minted guest session and product).
     const rlWindowMs = 60 * 60 * 1000;
     const buckets: Array<{ key: string; limit: number }> = identity
       ? [{ key: identity.subject.slice(0, 200), limit: 120 }]
@@ -157,10 +169,13 @@ export const listRoomVotes = query({
       160
     );
 
-    const products = await ctx.db
+    const rawProducts = await ctx.db
       .query("products")
       .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
-      .take(200);
+      .take(201);
+    const productsTruncated = rawProducts.length > 200;
+    const products = productsTruncated ? rawProducts.slice(0, 200) : rawProducts;
+
     const counts: Record<string, number> = {};
     for (const prod of products) {
       if (typeof prod.voteCount === "number" && prod.voteCount > 0) {
@@ -169,18 +184,53 @@ export const listRoomVotes = query({
     }
 
     const mine = new Set<string>();
+    let callerVotesTruncated = false;
     if (callerKey) {
-      const callerVotes = await ctx.db
+      const rawCallerVotes = await ctx.db
         .query("votes")
         .withIndex("by_room_voter", (q) =>
           q.eq("roomId", args.roomId).eq("voterKey", callerKey)
         )
-        .take(200);
+        .take(201);
+      callerVotesTruncated = rawCallerVotes.length > 200;
+      const callerVotes = callerVotesTruncated
+        ? rawCallerVotes.slice(0, 200)
+        : rawCallerVotes;
       for (const vote of callerVotes) {
         mine.add(String(vote.productId));
       }
     }
 
-    return { counts, myVotedProductIds: [...mine], truncated: false };
+    return {
+      counts,
+      myVotedProductIds: [...mine],
+      truncated: productsTruncated || callerVotesTruncated,
+    };
+  },
+});
+
+/**
+ * Internal maintenance: backfill `products.voteCount` from existing `votes`
+ * rows so legacy records created before atomic counters are 100% consistent.
+ */
+export const backfillProductVoteCounts = internalMutation({
+  args: {},
+  handler: async (
+    ctx
+  ): Promise<{ productsScanned: number; productsUpdated: number }> => {
+    const products = await ctx.db.query("products").collect();
+    let productsUpdated = 0;
+    for (const product of products) {
+      const votes = await ctx.db
+        .query("votes")
+        .withIndex("by_product", (q) => q.eq("productId", product._id))
+        .collect();
+      const actualCount = votes.length;
+      if ((product.voteCount ?? 0) !== actualCount) {
+        await ctx.db.patch("products", product._id, { voteCount: actualCount });
+        productsUpdated += 1;
+      }
+    }
+    return { productsScanned: products.length, productsUpdated };
   },
 });

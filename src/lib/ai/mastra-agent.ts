@@ -22,6 +22,7 @@ import {
   type DupeProduct,
 } from "./firecrawl";
 import { verifyProductListing } from "./anchor-browser";
+import { productVariantKey } from "./product-persistence";
 
 const DupeProductSchema = SourcedProductSchema.extend({
   savingsPercent: z.number(),
@@ -67,6 +68,9 @@ const SourceStepOutputSchema = z.object({
 
 const VerifiedProductSchema = z.object({
   productUrl: z.string(),
+  variantKey: z.string(),
+  kind: z.enum(["match", "dupe"]),
+  recommendedPriceUsd: z.number(),
   livePriceUsd: z.number().optional(),
   inStock: z.boolean().optional(),
   screenshotBase64: z.string(),
@@ -392,12 +396,32 @@ const budgetAndVerifyStep = createStep({
     if (inputData.verifyLive) {
       const topSelection = optimization.selectionsWithMeta[0];
       if (topSelection) {
+        const matchedPin = pins.find(
+          (p) => p.item.label === topSelection.item.label
+        );
+        const isDupe = Boolean(
+          matchedPin?.dupes.some(
+            (d) =>
+              d.productUrl.toLowerCase() ===
+                topSelection.recommended.productUrl.toLowerCase() &&
+              Math.abs(d.priceUsd - topSelection.recommended.priceUsd) < 0.01
+          )
+        );
+        const kind: "match" | "dupe" = isDupe ? "dupe" : "match";
+        const variantKey = productVariantKey(
+          kind,
+          topSelection.recommended.productUrl,
+          topSelection.recommended.priceUsd
+        );
         try {
           const live = await verifyProductListing(
             topSelection.recommended.productUrl
           );
           const entry: VerifiedProduct = {
             productUrl: topSelection.recommended.productUrl,
+            variantKey,
+            kind,
+            recommendedPriceUsd: topSelection.recommended.priceUsd,
             screenshotBase64: live.screenshotBase64,
             screenshotMimeType: live.screenshotMimeType,
             checkedAt: live.checkedAt,

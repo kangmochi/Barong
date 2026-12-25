@@ -149,7 +149,8 @@ export default defineSchema({
       v.literal("upload_url"),
       v.literal("create_room"),
       v.literal("vote"),
-      v.literal("pin_write")
+      v.literal("pin_write"),
+      v.literal("guest_session")
     ),
     windowStart: v.number(),
     count: v.number(),
@@ -166,5 +167,15 @@ export default defineSchema({
     createdAt: v.number(),
   })
     .index("by_storage", ["storageId"])
+    .index("by_expires", ["expiresAt"]),
+
+  // 9. Server-minted Guest Sessions (IP-throttled via POST /guest-session)
+  guestSessions: defineTable({
+    token: v.string(),
+    ipHash: v.string(),
+    createdAt: v.number(),
+    expiresAt: v.number(),
+  })
+    .index("by_token", ["token"])
     .index("by_expires", ["expiresAt"]),
 });

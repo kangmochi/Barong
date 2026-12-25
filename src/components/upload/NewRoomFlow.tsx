@@ -10,7 +10,10 @@ import { useBarongMutations } from "@/components/convex/hooks";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { cn } from "@/components/ui/cn";
 import { UploadDropzone } from "@/components/upload/UploadDropzone";
-import { getOrCreateGuestKey } from "@/lib/guest-key";
+import {
+  ensureServerGuestKey,
+  resolveConvexSiteUrl,
+} from "@/lib/guest-key";
 import { traceBarong, captureBarongError } from "@/lib/sentry/trace";
 import {
   SUPPORTED_CURRENCIES,
@@ -38,16 +41,6 @@ function generateRoomSlug(title: string): string {
  * sourcing vs staging mode, then create the room and land in the studio.
  * Wrapped in a Sentry span; degrades to a clear notice in preview mode.
  */
-function resolveConvexSiteUrl(): string | null {
-  const explicit = process.env.NEXT_PUBLIC_CONVEX_SITE_URL?.trim();
-  if (explicit) return explicit.replace(/\/+$/, "");
-  const cloud = process.env.NEXT_PUBLIC_CONVEX_URL?.trim();
-  if (cloud && cloud.includes(".convex.cloud")) {
-    return cloud.replace(".convex.cloud", ".convex.site").replace(/\/+$/, "");
-  }
-  return null;
-}
-
 export function NewRoomFlow() {
   const router = useRouter();
   const mutations = useBarongMutations();
@@ -91,10 +84,10 @@ export function NewRoomFlow() {
     setSubmitting(true);
     try {
       await traceBarong("barong.upload", "create-room", async () => {
-        // 1. Upload through Convex's server-bound HTTP action (`/upload-room`),
-        // which verifies JPEG/PNG/WebP magic bytes & size BEFORE storing and
-        // cryptographically binds `storageId` to `uploadSessionId` on the server.
-        const guestKey = getOrCreateGuestKey();
+        // 1. Obtain a server-minted guest session (when not signed in) and
+        // upload through Convex's server-bound HTTP action (`/upload-room`),
+        // which verifies JPEG/PNG/WebP magic bytes & streaming size <= 10 MB
+        // BEFORE storing and binds `storageId` to `uploadSessionId`.
         const siteUrl = resolveConvexSiteUrl();
         if (!siteUrl) {
           throw new Error(
@@ -103,15 +96,19 @@ export function NewRoomFlow() {
         }
         const uploadHeaders: Record<string, string> = {
           "Content-Type": file.type,
-          "X-Guest-Key": guestKey,
         };
+        let guestKey: string | undefined;
         if (user) {
           try {
             const token = await getAccessToken();
             if (token) uploadHeaders.Authorization = `Bearer ${token}`;
           } catch {
-            /* fall back to guestKey header if token unavailable */
+            /* fall back to server guest session if token unavailable */
           }
+        }
+        if (!uploadHeaders.Authorization) {
+          guestKey = await ensureServerGuestKey();
+          if (guestKey) uploadHeaders["X-Guest-Key"] = guestKey;
         }
         const uploadResponse = await fetch(`${siteUrl}/upload-room`, {
           method: "POST",
@@ -138,7 +135,7 @@ export function NewRoomFlow() {
           mode,
           imageStorageId: storageId,
           uploadSessionId,
-          guestOwnerKey: guestKey,
+          ...(guestKey ? { guestOwnerKey: guestKey } : {}),
           currency,
           budgetLimitUsd,
         });
@@ -153,9 +150,12 @@ export function NewRoomFlow() {
                   roomId,
                   budgetLimitUsd,
                   maxPins: 4,
-                  guestKey,
+                  ...(guestKey ? { guestKey } : {}),
                 })
-              : mutations.scanRoom({ roomId, guestKey });
+              : mutations.scanRoom({
+                  roomId,
+                  ...(guestKey ? { guestKey } : {}),
+                });
           void trigger.catch((scanErr: unknown) =>
             captureBarongError(scanErr, { flow: "auto-scan", roomId })
           );

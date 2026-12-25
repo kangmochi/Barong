@@ -208,15 +208,15 @@ const DEMO_ROOMS: SeedRoom[] = [
           {
             kind: "dupe",
             tier: "budget",
-            title: "LISTERBY Coffee Table, Oak Veneer",
+            title: "ÖRTRÄSK Coffee Table, Brown Ash Veneer",
             storeName: "IKEA",
             productUrl:
-              "https://www.ikea.com/us/en/p/listerby-coffee-table-oak-veneer-50515316/",
+              "https://www.ikea.com/us/en/p/oertraesk-coffee-table-brown-ash-veneer-10635845/",
             imageUrl: IMG.interiorTable,
-            priceUsd: 199,
+            priceUsd: 199.99,
             inStock: true,
             rentFriendly: true,
-            savingsPercent: savings(299, 199),
+            savingsPercent: savings(299, 199.99),
           },
           {
             kind: "dupe",
@@ -269,10 +269,10 @@ const DEMO_ROOMS: SeedRoom[] = [
           {
             kind: "dupe",
             tier: "balanced",
-            title: "RANARP Pendant Lamp, Off-White & Brass",
+            title: "SOLKLINT Pendant Lamp, Brass & Gray Clear Glass",
             storeName: "IKEA",
             productUrl:
-              "https://www.ikea.com/us/en/p/ranarp-pendant-lamp-off-white-30390970/",
+              "https://www.ikea.com/us/en/p/solklint-pendant-lamp-brass-gray-clear-glass-30464098/",
             imageUrl: IMG.lampWarm,
             priceUsd: 49.99,
             inStock: true,
@@ -282,15 +282,15 @@ const DEMO_ROOMS: SeedRoom[] = [
           {
             kind: "dupe",
             tier: "budget",
-            title: "HEKTAR Pendant Lamp, Dark Gray & Brass",
+            title: "SKURUP Pendant Lamp, Black",
             storeName: "IKEA",
             productUrl:
-              "https://www.ikea.com/us/en/p/hektar-pendant-lamp-dark-gray-40390371/",
+              "https://www.ikea.com/us/en/p/skurup-pendant-lamp-black-70407124/",
             imageUrl: IMG.lampWarm,
-            priceUsd: 39.99,
+            priceUsd: 29.99,
             inStock: true,
             rentFriendly: true,
-            savingsPercent: savings(JOGLO_MATCH_PRICES.pendant, 39.99),
+            savingsPercent: savings(JOGLO_MATCH_PRICES.pendant, 29.99),
           },
         ],
       },
@@ -318,15 +318,15 @@ const DEMO_ROOMS: SeedRoom[] = [
           {
             kind: "dupe",
             tier: "balanced",
-            title: "KIVIK 2-Seat Sofa, Tibbleby Beige-Gray",
+            title: "KIVIK 3-Seat Sofa, Somneryd Light Brown-Beige",
             storeName: "IKEA",
             productUrl:
-              "https://www.ikea.com/us/en/p/kivik-sofa-tibbleby-beige-gray-s09440599/",
+              "https://www.ikea.com/us/en/p/kivik-3-seat-sofa-somneryd-light-brown-beige-s49637612/",
             imageUrl: IMG.interiorSofa,
-            priceUsd: 799,
+            priceUsd: 989.99,
             inStock: true,
-            dimensions: '74"L x 37"W x 32"H',
-            savingsPercent: savings(JOGLO_MATCH_PRICES.sofa, 799),
+            dimensions: '89"L x 37"W x 32"H',
+            savingsPercent: savings(JOGLO_MATCH_PRICES.sofa, 989.99),
           },
           {
             kind: "dupe",
@@ -367,14 +367,14 @@ const DEMO_ROOMS: SeedRoom[] = [
           {
             kind: "dupe",
             tier: "balanced",
-            title: "LISTERBY Coffee Table, Oak Veneer",
+            title: "ÖRTRÄSK Coffee Table, Brown Ash Veneer",
             storeName: "IKEA",
             productUrl:
-              "https://www.ikea.com/us/en/p/listerby-coffee-table-oak-veneer-50515316/",
+              "https://www.ikea.com/us/en/p/oertraesk-coffee-table-brown-ash-veneer-10635845/",
             imageUrl: IMG.interiorTable,
-            priceUsd: 199,
+            priceUsd: 199.99,
             inStock: true,
-            savingsPercent: savings(299, 199),
+            savingsPercent: savings(299, 199.99),
           },
           {
             kind: "dupe",

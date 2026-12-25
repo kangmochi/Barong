@@ -39,11 +39,19 @@ export const isConvexConfigured = Boolean(process.env.NEXT_PUBLIC_CONVEX_URL);
 
 const FIXTURE_FALLBACK_MS = 8000;
 
+export type BackendStatus =
+  | "live"
+  | "preview"
+  | "timeout"
+  | "empty"
+  | "not_found";
+
 export type RoomDetailState = {
   detail: RoomDetail | null;
   isLoading: boolean;
   notFound: boolean;
   isLive: boolean;
+  backendStatus: BackendStatus;
 };
 
 /** True when a query has been pending longer than the fallback window. */
@@ -60,13 +68,17 @@ function useLoadingTimedOut(isWaiting: boolean): boolean {
   return timedOut;
 }
 
-function fixtureState(slug: string): RoomDetailState {
+function fixtureState(
+  slug: string,
+  backendStatus: BackendStatus
+): RoomDetailState {
   const fixture = getDemoRoomDetail(slug);
   return {
     detail: fixture,
     isLoading: false,
     notFound: fixture === null,
     isLive: false,
+    backendStatus: fixture ? backendStatus : "not_found",
   };
 }
 
@@ -74,6 +86,7 @@ export function useDemoRooms(): {
   rooms: RoomDoc[];
   isLoading: boolean;
   isLive: boolean;
+  backendStatus: BackendStatus;
 } {
   const query = useQuery(
     roomFunctions.listDemoRooms,
@@ -82,18 +95,97 @@ export function useDemoRooms(): {
   const timedOut = useLoadingTimedOut(isConvexConfigured && query === undefined);
 
   return useMemo(() => {
-    if (!isConvexConfigured || timedOut) {
-      return { rooms: DEMO_ROOMS, isLoading: false, isLive: false };
+    if (!isConvexConfigured) {
+      return {
+        rooms: DEMO_ROOMS,
+        isLoading: false,
+        isLive: false,
+        backendStatus: "preview",
+      };
+    }
+    if (timedOut) {
+      return {
+        rooms: DEMO_ROOMS,
+        isLoading: false,
+        isLive: false,
+        backendStatus: "timeout",
+      };
     }
     if (query === undefined) {
-      return { rooms: [], isLoading: true, isLive: true };
+      return {
+        rooms: [],
+        isLoading: true,
+        isLive: true,
+        backendStatus: "live",
+      };
     }
     const live = normalizeRoomList(query);
-    // Live backend reachable but not seeded yet: keep the demo browsable.
     if (live.length === 0) {
-      return { rooms: DEMO_ROOMS, isLoading: false, isLive: false };
+      return {
+        rooms: DEMO_ROOMS,
+        isLoading: false,
+        isLive: false,
+        backendStatus: "empty",
+      };
     }
-    return { rooms: live, isLoading: false, isLive: true };
+    return {
+      rooms: live,
+      isLoading: false,
+      isLive: true,
+      backendStatus: "live",
+    };
+  }, [query, timedOut]);
+}
+
+export function useMyRooms(limit = 24): {
+  rooms: RoomDoc[];
+  hasMore: boolean;
+  isLoading: boolean;
+  isLive: boolean;
+  backendStatus: BackendStatus;
+} {
+  const query = useQuery(
+    roomFunctions.listMyRooms,
+    isConvexConfigured ? { limit } : "skip"
+  );
+  const timedOut = useLoadingTimedOut(isConvexConfigured && query === undefined);
+
+  return useMemo(() => {
+    if (!isConvexConfigured) {
+      return {
+        rooms: [],
+        hasMore: false,
+        isLoading: false,
+        isLive: false,
+        backendStatus: "preview",
+      };
+    }
+    if (timedOut) {
+      return {
+        rooms: [],
+        hasMore: false,
+        isLoading: false,
+        isLive: false,
+        backendStatus: "timeout",
+      };
+    }
+    if (query === undefined) {
+      return {
+        rooms: [],
+        hasMore: false,
+        isLoading: true,
+        isLive: true,
+        backendStatus: "live",
+      };
+    }
+    const rooms = normalizeRoomList(query.rooms);
+    return {
+      rooms,
+      hasMore: Boolean(query.hasMore),
+      isLoading: false,
+      isLive: true,
+      backendStatus: rooms.length === 0 ? "empty" : "live",
+    };
   }, [query, timedOut]);
 }
 
@@ -125,23 +217,50 @@ export function useRoomDetail(slug: string): RoomDetailState {
   const timedOut = useLoadingTimedOut(waiting);
 
   return useMemo<RoomDetailState>(() => {
-    if (!isConvexConfigured || timedOut) {
-      return fixtureState(slug);
+    if (!isConvexConfigured) {
+      return fixtureState(slug, "preview");
+    }
+    if (timedOut) {
+      return fixtureState(slug, "timeout");
     }
     if (roomQuery === undefined) {
-      return { detail: null, isLoading: true, notFound: false, isLive: true };
+      return {
+        detail: null,
+        isLoading: true,
+        notFound: false,
+        isLive: true,
+        backendStatus: "live",
+      };
     }
     if (roomQuery === null || room === null) {
-      // Live backend answered "no such room" — fall back to a known demo
-      // fixture when one exists, otherwise honor the 404.
+      // Live backend answered "no such room" — distinguish unseeded demo slug
+      // ("empty") from genuine 404 ("not_found").
       const fixture = getDemoRoomDetail(slug);
       if (fixture) {
-        return { detail: fixture, isLoading: false, notFound: false, isLive: false };
+        return {
+          detail: fixture,
+          isLoading: false,
+          notFound: false,
+          isLive: false,
+          backendStatus: "empty",
+        };
       }
-      return { detail: null, isLoading: false, notFound: true, isLive: true };
+      return {
+        detail: null,
+        isLoading: false,
+        notFound: true,
+        isLive: true,
+        backendStatus: "not_found",
+      };
     }
     if (pinsQuery === undefined || productsQuery === undefined) {
-      return { detail: null, isLoading: true, notFound: false, isLive: true };
+      return {
+        detail: null,
+        isLoading: true,
+        notFound: false,
+        isLive: true,
+        backendStatus: "live",
+      };
     }
 
     const products = productsQuery
@@ -161,6 +280,7 @@ export function useRoomDetail(slug: string): RoomDetailState {
       isLoading: false,
       notFound: false,
       isLive: true,
+      backendStatus: "live",
     };
   }, [roomQuery, room, pinsQuery, productsQuery, slug, timedOut]);
 }
@@ -210,7 +330,6 @@ export function useBarongMutations() {
   const toggleVoteMutation = useMutation(voteFunctions.toggleVote);
   const updateRoomSettingsMutation = useMutation(roomFunctions.updateRoomSettings);
   const createRoomMutation = useMutation(roomFunctions.createRoom);
-  const generateUploadUrlMutation = useMutation(roomFunctions.generateUploadUrl);
 
   return useMemo(() => {
     const guard = <A extends unknown[], R>(
@@ -241,7 +360,6 @@ export function useBarongMutations() {
       toggleVote: guard("Voting", toggleVoteMutation),
       updateRoomSettings: guard("Updating room settings", updateRoomSettingsMutation),
       createRoom: guard("Creating a room", createRoomMutation),
-      generateUploadUrl: guard("Generating an upload URL", generateUploadUrlMutation),
     };
   }, [
     scanRoomAction,
@@ -255,7 +373,6 @@ export function useBarongMutations() {
     toggleVoteMutation,
     updateRoomSettingsMutation,
     createRoomMutation,
-    generateUploadUrlMutation,
   ]);
 }
 

@@ -18,6 +18,7 @@ import {
   runBarongSourcingWorkflow,
   type SourcingWorkflowOutput,
 } from "../src/lib/ai/mastra-agent";
+import { productVariantKey } from "../src/lib/ai/product-persistence";
 
 const RATE_LIMITS = {
   vision_scan: { limit: 30, windowMs: 60 * 60 * 1000 },
@@ -1068,7 +1069,7 @@ export const runMastraSourcing = action({
         }
       );
 
-      const savedByUrl = new Map<string, Id<"products">>();
+      const savedByVariantKey = new Map<string, Id<"products">>();
       let persistedTotalUsd = 0;
       for (let index = 0; index < output.pins.length; index += 1) {
         const pinId = pinIds[index];
@@ -1112,13 +1113,16 @@ export const runMastraSourcing = action({
         });
         persistedTotalUsd += stored.selectedPriceUsd;
         for (const entry of stored.saved) {
-          savedByUrl.set(entry.productUrl.toLowerCase(), entry.productId);
+          savedByVariantKey.set(
+            productVariantKey(entry.kind, entry.productUrl, entry.priceUsd),
+            entry.productId
+          );
         }
       }
 
       let verifiedCount = 0;
       for (const verified of output.verified ?? []) {
-        const productId = savedByUrl.get(verified.productUrl.toLowerCase());
+        const productId = savedByVariantKey.get(verified.variantKey);
         if (!productId) continue;
         try {
           const bytes = Buffer.from(verified.screenshotBase64, "base64");

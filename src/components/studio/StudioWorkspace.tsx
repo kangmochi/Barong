@@ -33,7 +33,7 @@ import { CategoryIcon, PIN_CATEGORIES } from "@/components/ui/CategoryIcon";
 import { cn } from "@/components/ui/cn";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { CanvasSkeleton, ProductCardSkeleton, Skeleton } from "@/components/ui/Skeleton";
-import { getOrCreateGuestKey } from "@/lib/guest-key";
+import { ensureServerGuestKey, getCachedGuestKey } from "@/lib/guest-key";
 import { captureBarongError, traceScan, traceSourcing, traceVerification } from "@/lib/sentry/trace";
 import {
   formatCurrency,
@@ -61,7 +61,8 @@ export function StudioWorkspace({
   slug: string;
   initialPin?: number;
 }) {
-  const { detail, isLoading, notFound, isLive } = useRoomDetail(slug);
+  const { detail, isLoading, notFound, isLive, backendStatus } =
+    useRoomDetail(slug);
   const mutations = useBarongMutations();
   const { user } = useAuth();
 
@@ -84,10 +85,19 @@ export function StudioWorkspace({
   const [notice, setNotice] = useState<string | null>(null);
   const [mobileTab, setMobileTab] = useState<"canvas" | "products">("canvas");
 
-  // Stable high-entropy per-browser guest key shared with NewRoomFlow.
+  // Hydrate cached server-minted guest session token if present (never fabricates keys client-side).
   useEffect(() => {
-    setGuestKey(getOrCreateGuestKey());
+    const cached = getCachedGuestKey();
+    if (cached) setGuestKey(cached);
   }, []);
+
+  const resolveActiveGuestKey = async (): Promise<string | undefined> => {
+    if (user?.id) return undefined;
+    if (guestKey) return guestKey;
+    const minted = await ensureServerGuestKey();
+    if (minted) setGuestKey(minted);
+    return minted || undefined;
+  };
 
   const room = detail?.room ?? null;
   const voterKey = user?.id ?? guestKey;
@@ -215,12 +225,17 @@ export function StudioWorkspace({
       setNotice("Demo rooms are read-only. Upload your own room to scan with Mistral Vision.");
       return;
     }
-    const activeGuestKey = guestKey || getOrCreateGuestKey();
     setScanning(true);
     setNotice(null);
-    traceScan("scan-room", () =>
-      mutations.scanRoom({ roomId: room._id, guestKey: activeGuestKey })
-    )
+    void resolveActiveGuestKey()
+      .then((activeGuestKey) =>
+        traceScan("scan-room", () =>
+          mutations.scanRoom({
+            roomId: room._id,
+            ...(activeGuestKey ? { guestKey: activeGuestKey } : {}),
+          })
+        )
+      )
       .catch((err: unknown) => {
         captureBarongError(err, { action: "scan-room", roomId: room._id });
         setNotice(err instanceof Error ? err.message : "Scan failed to start.");
@@ -233,17 +248,19 @@ export function StudioWorkspace({
       setNotice("Upload your own room to run the Mastra budget optimizer workflow.");
       return;
     }
-    const activeGuestKey = guestKey || getOrCreateGuestKey();
     setOptimizing(true);
     setNotice(null);
-    traceSourcing("mastra-optimize-budget", () =>
-      mutations.runMastraSourcing({
-        roomId: room._id,
-        budgetLimitUsd: room.budgetLimitUsd,
-        maxPins: 4,
-        guestKey: activeGuestKey,
-      })
-    )
+    void resolveActiveGuestKey()
+      .then((activeGuestKey) =>
+        traceSourcing("mastra-optimize-budget", () =>
+          mutations.runMastraSourcing({
+            roomId: room._id,
+            budgetLimitUsd: room.budgetLimitUsd,
+            maxPins: 4,
+            ...(activeGuestKey ? { guestKey: activeGuestKey } : {}),
+          })
+        )
+      )
       .then((res) => {
         setLocalSelections({});
         const totalLabel = formatCurrency(res.totalUsd, currency);
@@ -303,18 +320,21 @@ export function StudioWorkspace({
       );
       return;
     }
-    const activeGuestKey = guestKey || getOrCreateGuestKey();
-    traceScan("point-to-scan", () =>
-      mutations.addManualPin({
-        roomId: room._id,
-        label,
-        category: pinCategory,
-        xPercent: pendingPin.xPercent,
-        yPercent: pendingPin.yPercent,
-        searchQuery: label,
-        guestKey: activeGuestKey,
-      })
-    )
+    const coords = pendingPin;
+    void resolveActiveGuestKey()
+      .then((activeGuestKey) =>
+        traceScan("point-to-scan", () =>
+          mutations.addManualPin({
+            roomId: room._id,
+            label,
+            category: pinCategory,
+            xPercent: coords.xPercent,
+            yPercent: coords.yPercent,
+            searchQuery: label,
+            ...(activeGuestKey ? { guestKey: activeGuestKey } : {}),
+          })
+        )
+      )
       .then((pinId) => {
         setSelectedPinId(pinId);
         setPendingPin(null);
@@ -330,9 +350,13 @@ export function StudioWorkspace({
       setLocalPins((current) => current.filter((p) => p._id !== pinId));
       return;
     }
-    const activeGuestKey = guestKey || getOrCreateGuestKey();
-    mutations
-      .deletePin({ pinId, guestKey: activeGuestKey })
+    void resolveActiveGuestKey()
+      .then((activeGuestKey) =>
+        mutations.deletePin({
+          pinId,
+          ...(activeGuestKey ? { guestKey: activeGuestKey } : {}),
+        })
+      )
       .then(() => {
         setSelectedPinId((current) => (current === pinId ? null : current));
       })
@@ -350,14 +374,16 @@ export function StudioWorkspace({
     // Demo rooms stay client-local so visitors can swap alternatives & preview
     // budget changes freely without mutating shared demo state.
     if (!isLive || room.isDemo) return;
-    const activeGuestKey = guestKey || getOrCreateGuestKey();
-    traceSourcing("select-product", () =>
-      mutations.selectProductForPin({
-        pinId: pin._id,
-        productId: product._id,
-        guestKey: activeGuestKey,
-      })
-    )
+    void resolveActiveGuestKey()
+      .then((activeGuestKey) =>
+        traceSourcing("select-product", () =>
+          mutations.selectProductForPin({
+            pinId: pin._id,
+            productId: product._id,
+            ...(activeGuestKey ? { guestKey: activeGuestKey } : {}),
+          })
+        )
+      )
       .then(() => {
         // Clear local override once Convex persists so realtime multi-tab
         // selections from collaborators are never masked.
@@ -389,17 +415,17 @@ export function StudioWorkspace({
       setNotice("Demo rooms are read-only. Upload your own room to re-run Firecrawl sourcing.");
       return;
     }
-    const activeGuestKey = guestKey || getOrCreateGuestKey();
     setSearchingPinIds((current) => new Set(current).add(pin._id));
     setNotice(null);
-    // Pin-scoped sourcing: refreshes matches & affordable alternatives ONLY for
-    // this pin without rescanning or duplicating other pins in the room.
-    traceSourcing("find-alternatives-for-pin", () =>
-      mutations.sourceAlternativesForPin({
-        pinId: pin._id,
-        guestKey: activeGuestKey,
-      })
-    )
+    void resolveActiveGuestKey()
+      .then((activeGuestKey) =>
+        traceSourcing("find-alternatives-for-pin", () =>
+          mutations.sourceAlternativesForPin({
+            pinId: pin._id,
+            ...(activeGuestKey ? { guestKey: activeGuestKey } : {}),
+          })
+        )
+      )
       .then((res) => {
         if (res.status === "error" || res.productCount === 0) {
           setNotice("No new store alternatives matched this pin right now. Try adjusting the label or try again.");
@@ -428,16 +454,19 @@ export function StudioWorkspace({
       setNotice("Demo rooms are read-only. Upload your own room to use Point-to-Scan.");
       return;
     }
-    const activeGuestKey = guestKey || getOrCreateGuestKey();
+    const coords = pendingPin;
     setScanning(true);
-    traceScan("point-to-scan", () =>
-      mutations.scanPoint({
-        roomId: room._id,
-        xPercent: pendingPin.xPercent,
-        yPercent: pendingPin.yPercent,
-        guestKey: activeGuestKey,
-      })
-    )
+    void resolveActiveGuestKey()
+      .then((activeGuestKey) =>
+        traceScan("point-to-scan", () =>
+          mutations.scanPoint({
+            roomId: room._id,
+            xPercent: coords.xPercent,
+            yPercent: coords.yPercent,
+            ...(activeGuestKey ? { guestKey: activeGuestKey } : {}),
+          })
+        )
+      )
       .then((result) => {
         setSelectedPinId(result.pinId);
         setPendingPin(null);
@@ -459,14 +488,16 @@ export function StudioWorkspace({
       }
       return;
     }
-    const activeGuestKey = guestKey || getOrCreateGuestKey();
     setVerifying({ product, view: { status: "running" } });
-    traceVerification("verify-live-price", () =>
-      mutations.verifyProductLive({
-        productId: product._id,
-        guestKey: activeGuestKey,
-      })
-    )
+    void resolveActiveGuestKey()
+      .then((activeGuestKey) =>
+        traceVerification("verify-live-price", () =>
+          mutations.verifyProductLive({
+            productId: product._id,
+            ...(activeGuestKey ? { guestKey: activeGuestKey } : {}),
+          })
+        )
+      )
       .then((result) => {
         setVerifying({
           product,
@@ -494,10 +525,6 @@ export function StudioWorkspace({
   };
 
   const handleVote = (product: ProductDoc) => {
-    const activeVoterKey = user?.id ?? (guestKey || getOrCreateGuestKey());
-    if (!guestKey && !user?.id && activeVoterKey) {
-      setGuestKey(activeVoterKey);
-    }
     const wasVoted = votedProductIds.has(product._id);
     setVotedProductIds((current) => {
       const next = new Set(current);
@@ -507,12 +534,18 @@ export function StudioWorkspace({
     });
     // Demo rooms stay strictly read-only on the server; keep demo votes local.
     if (!isLive || room.isDemo) return;
-    mutations
-      .toggleVote({
-        roomId: room._id,
-        productId: product._id,
-        voterKey: activeVoterKey,
-      })
+    void resolveActiveGuestKey()
+      .then((activeGuestKey) =>
+        mutations.toggleVote({
+          roomId: room._id,
+          productId: product._id,
+          ...(user?.id
+            ? { voterKey: user.id }
+            : activeGuestKey
+              ? { voterKey: activeGuestKey }
+              : {}),
+        })
+      )
       .catch((err: unknown) => {
         // Rollback optimistic vote if server rejects
         setVotedProductIds((current) => {
@@ -522,6 +555,7 @@ export function StudioWorkspace({
           return next;
         });
         captureBarongError(err, { action: "toggle-vote" });
+        setNotice(err instanceof Error ? err.message : "Could not record vote.");
       });
   };
 
@@ -551,15 +585,23 @@ export function StudioWorkspace({
               <span className="rounded-full border border-white/15 px-2 py-0.5 uppercase tracking-wider">
                 {room.mode}
               </span>
-              {!isLive ? (
-                <span className="inline-flex items-center gap-1 rounded-full border border-[#c9a25e]/40 bg-[#c9a25e]/10 px-2 py-0.5 text-[#e8c98a]">
-                  <Eye className="h-3 w-3" aria-hidden="true" />
-                  Preview data
-                </span>
-              ) : (
+              {backendStatus === "live" ? (
                 <span className="inline-flex items-center gap-1 text-emerald-300">
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" />
                   Live via Convex
+                </span>
+              ) : backendStatus === "timeout" ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-[#b85d3b]/50 bg-[#b85d3b]/15 px-2 py-0.5 text-[#e08a6a]">
+                  Backend timeout · local fallback
+                </span>
+              ) : backendStatus === "empty" ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-[#c9a25e]/40 bg-[#c9a25e]/10 px-2 py-0.5 text-[#e8c98a]">
+                  Demo unseeded · local fallback
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full border border-[#c9a25e]/40 bg-[#c9a25e]/10 px-2 py-0.5 text-[#e8c98a]">
+                  <Eye className="h-3 w-3" aria-hidden="true" />
+                  Preview mode
                 </span>
               )}
             </p>
@@ -636,6 +678,15 @@ export function StudioWorkspace({
         onCurrencyChange={handleCurrencyChange}
         className="mt-4"
       />
+
+      {liveVoteSummary.truncated ? (
+        <div
+          role="status"
+          className="mt-4 rounded-2xl border border-[#c9a25e]/35 bg-[#c9a25e]/10 px-4 py-2 text-xs text-[#e8c98a]"
+        >
+          Showing the first 200 products and votes in this room.
+        </div>
+      ) : null}
 
       {/* Notice banner */}
       {notice ? (

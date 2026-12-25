@@ -8,7 +8,8 @@ const rateActionValidator = v.union(
   v.literal("upload_url"),
   v.literal("create_room"),
   v.literal("vote"),
-  v.literal("pin_write")
+  v.literal("pin_write"),
+  v.literal("guest_session")
 );
 
 /**

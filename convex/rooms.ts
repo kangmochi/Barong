@@ -70,7 +70,7 @@ function stripPrivateRoomFields(room: Doc<"rooms">) {
   return publicRoom;
 }
 
-const GUEST_KEY_RE = /^[a-zA-Z0-9_-]{16,128}$/;
+const GUEST_TOKEN_RE = /^gst_[a-f0-9]{32}$/;
 
 async function consumeMutationRateLimit(
   ctx: MutationCtx,
@@ -129,16 +129,24 @@ export const listDemoRooms = query({
 });
 
 export const listMyRooms = query({
-  args: {},
-  handler: async (ctx) => {
+  args: {
+    limit: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
-    if (!identity) return [];
-    const rooms = await ctx.db
+    if (!identity) return { rooms: [], hasMore: false };
+    const safeLimit = Math.min(100, Math.max(1, Math.floor(args.limit ?? 24)));
+    const raw = await ctx.db
       .query("rooms")
       .withIndex("by_owner", (q) => q.eq("ownerId", identity.subject))
       .order("desc")
-      .take(50);
-    return rooms.map(stripPrivateRoomFields);
+      .take(safeLimit + 1);
+    const hasMore = raw.length > safeLimit;
+    const page = hasMore ? raw.slice(0, safeLimit) : raw;
+    return {
+      rooms: page.map(stripPrivateRoomFields),
+      hasMore,
+    };
   },
 });
 
@@ -177,14 +185,26 @@ export const createRoom = mutation({
     ctx,
     args
   ): Promise<{ roomId: Id<"rooms">; slug: string }> => {
-    // 1. Validate ALL caller inputs BEFORE consuming any rate-limit quota so
-    // malformed requests cannot burn actor or global guest budgets.
+    // 1. Validate ALL caller inputs & server-minted guest session BEFORE
+    // consuming any rate-limit quota so malformed requests cannot burn budgets.
     const identity = await ctx.auth.getUserIdentity();
     const guestOwnerKey = args.guestOwnerKey?.trim();
-    if (!identity && (!guestOwnerKey || !GUEST_KEY_RE.test(guestOwnerKey))) {
-      throw new Error(
-        "A valid guest session key (or WorkOS sign-in) is required to create a room."
-      );
+    const now = Date.now();
+    if (!identity) {
+      if (!guestOwnerKey || !GUEST_TOKEN_RE.test(guestOwnerKey)) {
+        throw new Error(
+          "A valid server-issued guest session (or WorkOS sign-in) is required to create a room."
+        );
+      }
+      const guestSession = await ctx.db
+        .query("guestSessions")
+        .withIndex("by_token", (q) => q.eq("token", guestOwnerKey))
+        .first();
+      if (!guestSession || guestSession.expiresAt < now) {
+        throw new Error(
+          "Guest session is invalid or expired. Please refresh and try again."
+        );
+      }
     }
 
     const title = args.title.replace(/\s+/g, " ").trim();
@@ -193,7 +213,6 @@ export const createRoom = mutation({
     }
 
     const budgetLimitUsd = validateBudget(args.budgetLimitUsd);
-    const now = Date.now();
 
     const ALLOWED_STORAGE_MIME = new Set([
       "image/jpeg",
@@ -384,66 +403,6 @@ export const createRoom = mutation({
   },
 });
 
-export const generateUploadUrl = mutation({
-  args: {
-    guestKey: v.optional(v.string()),
-  },
-  handler: async (
-    ctx,
-    args
-  ): Promise<{ uploadUrl: string; uploadSessionId: Id<"uploadSessions"> }> => {
-    const identity = await ctx.auth.getUserIdentity();
-    const guestKey = args.guestKey?.trim();
-    if (!identity && (!guestKey || !GUEST_KEY_RE.test(guestKey))) {
-      throw new Error(
-        "A valid guest session key (or WorkOS sign-in) is required to upload."
-      );
-    }
-
-    const windowMs = 60 * 60 * 1000;
-    const buckets: Array<{
-      userKey: string;
-      action: "upload_url";
-      limit: number;
-      windowMs: number;
-    }> = identity
-      ? [
-          {
-            userKey: identity.subject.slice(0, 200),
-            action: "upload_url",
-            limit: 40,
-            windowMs,
-          },
-        ]
-      : [
-          {
-            userKey: `guest_actor:${guestKey}`.slice(0, 200),
-            action: "upload_url",
-            limit: 15,
-            windowMs,
-          },
-          {
-            userKey: "guest:global_ceiling",
-            action: "upload_url",
-            limit: 500,
-            windowMs,
-          },
-        ];
-    await consumeMutationRateLimit(ctx, buckets, "Upload");
-
-    const now = Date.now();
-    const uploadSessionId = await ctx.db.insert("uploadSessions", {
-      ...(identity?.subject ? { ownerSubject: identity.subject } : {}),
-      ...(!identity && guestKey ? { guestOwnerKey: guestKey.slice(0, 160) } : {}),
-      consumed: false,
-      createdAt: now,
-      expiresAt: now + 15 * 60 * 1000,
-    });
-    const uploadUrl = await ctx.storage.generateUploadUrl();
-    return { uploadUrl, uploadSessionId };
-  },
-});
-
 export const updateRoomSettings = mutation({
   args: {
     roomId: v.id("rooms"),
@@ -500,6 +459,41 @@ export const updateRoomSettings = mutation({
 });
 
 /**
+ * Internal: store a server-minted guest session (24h TTL).
+ */
+export const createGuestSession = internalMutation({
+  args: {
+    token: v.string(),
+    ipHash: v.string(),
+  },
+  handler: async (ctx, args): Promise<{ expiresAt: number }> => {
+    const now = Date.now();
+    const expiresAt = now + 24 * 60 * 60 * 1000;
+    await ctx.db.insert("guestSessions", {
+      token: args.token,
+      ipHash: args.ipHash,
+      createdAt: now,
+      expiresAt,
+    });
+    return { expiresAt };
+  },
+});
+
+/**
+ * Internal: verify whether a guest session token exists and is unexpired.
+ */
+export const verifyGuestSession = internalQuery({
+  args: { token: v.string() },
+  handler: async (ctx, args): Promise<boolean> => {
+    const session = await ctx.db
+      .query("guestSessions")
+      .withIndex("by_token", (q) => q.eq("token", args.token))
+      .first();
+    return Boolean(session && session.expiresAt >= Date.now());
+  },
+});
+
+/**
  * Internal: bind a server-stored upload blob to its owner in `uploadSessions`.
  */
 export const recordServerUpload = internalMutation({
@@ -524,36 +518,62 @@ export const recordServerUpload = internalMutation({
 });
 
 /**
- * Internal cron: clean up expired, unconsumed uploadSessions and orphaned blobs.
+ * Internal cron: clean up expired, unconsumed uploadSessions (retaining any
+ * row whose storage delete fails so the next tick retries cleanly) and
+ * expired guestSessions.
  */
 export const cleanupExpiredUploads = internalMutation({
   args: {},
-  handler: async (ctx): Promise<{ cleaned: number }> => {
+  handler: async (
+    ctx
+  ): Promise<{ cleanedUploads: number; failedDeletes: number; cleanedGuests: number }> => {
     const now = Date.now();
-    let cleaned = 0;
-    while (true) {
-      const expired = await ctx.db
-        .query("uploadSessions")
-        .withIndex("by_expires", (q) => q.lt("expiresAt", now))
-        .take(100);
-      if (expired.length === 0) break;
-      for (const session of expired) {
-        if (!session.consumed && session.storageId) {
-          const attachedRoom = await ctx.db
-            .query("rooms")
-            .withIndex("by_image_storage", (q) =>
-              q.eq("imageStorageId", session.storageId)
-            )
-            .first();
-          if (!attachedRoom) {
-            await ctx.storage.delete(session.storageId).catch(() => {});
+    let cleanedUploads = 0;
+    let failedDeletes = 0;
+
+    const expiredUploads = await ctx.db
+      .query("uploadSessions")
+      .withIndex("by_expires", (q) => q.lt("expiresAt", now))
+      .take(100);
+    for (const session of expiredUploads) {
+      let storageCleared = true;
+      if (!session.consumed && session.storageId) {
+        const attachedRoom = await ctx.db
+          .query("rooms")
+          .withIndex("by_image_storage", (q) =>
+            q.eq("imageStorageId", session.storageId)
+          )
+          .first();
+        if (!attachedRoom) {
+          try {
+            await ctx.storage.delete(session.storageId);
+          } catch {
+            // Keep session row intact so the next cron run can retry cleanup.
+            storageCleared = false;
+            failedDeletes += 1;
           }
         }
+      }
+      if (storageCleared) {
         await ctx.db.delete("uploadSessions", session._id);
-        cleaned += 1;
+        cleanedUploads += 1;
       }
     }
-    return { cleaned };
+
+    let cleanedGuests = 0;
+    while (true) {
+      const expiredGuests = await ctx.db
+        .query("guestSessions")
+        .withIndex("by_expires", (q) => q.lt("expiresAt", now))
+        .take(200);
+      if (expiredGuests.length === 0) break;
+      for (const gs of expiredGuests) {
+        await ctx.db.delete("guestSessions", gs._id);
+        cleanedGuests += 1;
+      }
+    }
+
+    return { cleanedUploads, failedDeletes, cleanedGuests };
   },
 });
 

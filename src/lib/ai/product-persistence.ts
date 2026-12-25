@@ -56,21 +56,29 @@ export function filterAndDedupeProductCandidates<
   return kept;
 }
 
+export interface SelectionResolution<T extends PersistedProductRef> {
+  selected: T | null;
+  usedPriceFallback: boolean;
+}
+
 /**
- * Resolve which persisted product should be selected for a pin:
+ * Resolve which persisted product should be selected for a pin, explicitly
+ * reporting whether a cheapest-variant price fallback occurred:
  * 1. Exact `(productUrl, priceUsd)` match against Mastra's recommendation.
- * 2. Cheapest entry matching `recommended.productUrl` when priceUsd isn't exact.
+ * 2. Cheapest entry matching `recommended.productUrl` (`usedPriceFallback: true`).
  * 3. Previously kept selection (when not replacing all).
  * 4. First `match`, or first saved entry.
  */
-export function resolveSelectedPersistedProduct<T extends PersistedProductRef>(
+export function resolveSelectedPersistedProductWithMeta<
+  T extends PersistedProductRef,
+>(
   saved: T[],
   options: {
     recommended?: RecommendedProductKey;
     keptSelectedId?: string;
   }
-): T | null {
-  if (saved.length === 0) return null;
+): SelectionResolution<T> {
+  if (saved.length === 0) return { selected: null, usedPriceFallback: false };
 
   if (options.recommended?.productUrl) {
     const targetUrl = options.recommended.productUrl.trim().toLowerCase();
@@ -86,19 +94,36 @@ export function resolveSelectedPersistedProduct<T extends PersistedProductRef>(
         const exact = urlMatches.find(
           (entry) => Math.abs(entry.priceUsd - targetPrice) < 0.01
         );
-        if (exact) return exact;
+        if (exact) return { selected: exact, usedPriceFallback: false };
       }
-      // Prefer the cheapest variant on that URL so budget downgrades are preserved.
-      return urlMatches.reduce((best, entry) =>
+      // Explicit fallback to the cheapest variant on that URL when exact price wasn't found.
+      const cheapest = urlMatches.reduce((best, entry) =>
         entry.priceUsd < best.priceUsd ? entry : best
       );
+      return {
+        selected: cheapest,
+        usedPriceFallback: options.recommended.priceUsd !== undefined,
+      };
     }
   }
 
   if (options.keptSelectedId) {
     const kept = saved.find((entry) => entry.productId === options.keptSelectedId);
-    if (kept) return kept;
+    if (kept) return { selected: kept, usedPriceFallback: false };
   }
 
-  return saved.find((entry) => entry.kind === "match") ?? saved[0];
+  return {
+    selected: saved.find((entry) => entry.kind === "match") ?? saved[0],
+    usedPriceFallback: false,
+  };
+}
+
+export function resolveSelectedPersistedProduct<T extends PersistedProductRef>(
+  saved: T[],
+  options: {
+    recommended?: RecommendedProductKey;
+    keptSelectedId?: string;
+  }
+): T | null {
+  return resolveSelectedPersistedProductWithMeta(saved, options).selected;
 }

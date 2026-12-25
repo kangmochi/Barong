@@ -7,6 +7,7 @@ import {
   type MutationCtx,
 } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
+import { isValidGuestSession } from "./guestAuth";
 
 const SUPPORTED_CURRENCIES = [
   "USD",
@@ -70,8 +71,6 @@ function stripPrivateRoomFields(room: Doc<"rooms">) {
   return publicRoom;
 }
 
-const GUEST_TOKEN_RE = /^gst_[a-f0-9]{32}$/;
-
 async function consumeMutationRateLimit(
   ctx: MutationCtx,
   buckets: Array<{
@@ -130,22 +129,25 @@ export const listDemoRooms = query({
 
 export const listMyRooms = query({
   args: {
-    limit: v.optional(v.number()),
+    cursor: v.optional(v.string()),
+    numItems: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
-    if (!identity) return { rooms: [], hasMore: false };
-    const safeLimit = Math.min(100, Math.max(1, Math.floor(args.limit ?? 24)));
-    const raw = await ctx.db
+    if (!identity) {
+      return { rooms: [], nextCursor: null as string | null, isDone: true };
+    }
+    const pageSize = Math.min(50, Math.max(1, Math.floor(args.numItems ?? 24)));
+    const page = await ctx.db
       .query("rooms")
       .withIndex("by_owner", (q) => q.eq("ownerId", identity.subject))
       .order("desc")
-      .take(safeLimit + 1);
-    const hasMore = raw.length > safeLimit;
-    const page = hasMore ? raw.slice(0, safeLimit) : raw;
+      .paginate({ cursor: args.cursor ?? null, numItems: pageSize });
+
     return {
-      rooms: page.map(stripPrivateRoomFields),
-      hasMore,
+      rooms: page.page.map(stripPrivateRoomFields),
+      nextCursor: page.isDone ? null : page.continueCursor,
+      isDone: page.isDone,
     };
   },
 });
@@ -191,18 +193,10 @@ export const createRoom = mutation({
     const guestOwnerKey = args.guestOwnerKey?.trim();
     const now = Date.now();
     if (!identity) {
-      if (!guestOwnerKey || !GUEST_TOKEN_RE.test(guestOwnerKey)) {
+      const validGuest = await isValidGuestSession(ctx, guestOwnerKey);
+      if (!validGuest) {
         throw new Error(
           "A valid server-issued guest session (or WorkOS sign-in) is required to create a room."
-        );
-      }
-      const guestSession = await ctx.db
-        .query("guestSessions")
-        .withIndex("by_token", (q) => q.eq("token", guestOwnerKey))
-        .first();
-      if (!guestSession || guestSession.expiresAt < now) {
-        throw new Error(
-          "Guest session is invalid or expired. Please refresh and try again."
         );
       }
     }
@@ -485,11 +479,27 @@ export const createGuestSession = internalMutation({
 export const verifyGuestSession = internalQuery({
   args: { token: v.string() },
   handler: async (ctx, args): Promise<boolean> => {
-    const session = await ctx.db
-      .query("guestSessions")
-      .withIndex("by_token", (q) => q.eq("token", args.token))
-      .first();
-    return Boolean(session && session.expiresAt >= Date.now());
+    return await isValidGuestSession(ctx, args.token);
+  },
+});
+
+/**
+ * Internal: queue an already-expired uploadSession record when compensating
+ * delete fails in `POST /upload-room` so the hourly cron retries cleanup.
+ */
+export const recordOrphanCleanupFallback = internalMutation({
+  args: { storageId: v.id("_storage") },
+  handler: async (ctx, args) => {
+    const now = Date.now();
+    await ctx.db.insert("uploadSessions", {
+      storageId: args.storageId,
+      consumed: false,
+      retryCount: 1,
+      lastCleanupAttemptAt: now,
+      createdAt: now,
+      expiresAt: now - 1000,
+    });
+    return null;
   },
 });
 
@@ -518,46 +528,80 @@ export const recordServerUpload = internalMutation({
 });
 
 /**
- * Internal cron: clean up expired, unconsumed uploadSessions (retaining any
- * row whose storage delete fails so the next tick retries cleanly) and
+ * Internal cron: clean up expired, unconsumed uploadSessions using backoff so
+ * persistent storage.delete failures never head-of-line block other rows, plus
  * expired guestSessions.
  */
 export const cleanupExpiredUploads = internalMutation({
   args: {},
   handler: async (
     ctx
-  ): Promise<{ cleanedUploads: number; failedDeletes: number; cleanedGuests: number }> => {
+  ): Promise<{
+    cleanedUploads: number;
+    failedDeletes: number;
+    deadLettered: number;
+    cleanedGuests: number;
+  }> => {
     const now = Date.now();
+    const RETRY_BACKOFF_MS = 50 * 60 * 1000;
+    const MAX_RETRIES = 5;
     let cleanedUploads = 0;
     let failedDeletes = 0;
+    let deadLettered = 0;
+    let cursor: string | null = null;
 
-    const expiredUploads = await ctx.db
-      .query("uploadSessions")
-      .withIndex("by_expires", (q) => q.lt("expiresAt", now))
-      .take(100);
-    for (const session of expiredUploads) {
-      let storageCleared = true;
-      if (!session.consumed && session.storageId) {
-        const attachedRoom = await ctx.db
-          .query("rooms")
-          .withIndex("by_image_storage", (q) =>
-            q.eq("imageStorageId", session.storageId)
-          )
-          .first();
-        if (!attachedRoom) {
-          try {
-            await ctx.storage.delete(session.storageId);
-          } catch {
-            // Keep session row intact so the next cron run can retry cleanup.
-            storageCleared = false;
-            failedDeletes += 1;
+    // Scan up to 200 expired upload sessions per tick via cursor pagination
+    // so backed-off rows never block newer expired rows behind them.
+    let inspected = 0;
+    while (inspected < 200) {
+      const page = await ctx.db
+        .query("uploadSessions")
+        .withIndex("by_expires", (q) => q.lt("expiresAt", now))
+        .paginate({ cursor, numItems: 50 });
+
+      for (const session of page.page) {
+        inspected += 1;
+        const retries = session.retryCount ?? 0;
+        if (retries >= MAX_RETRIES) {
+          deadLettered += 1;
+          continue;
+        }
+        if (
+          session.lastCleanupAttemptAt &&
+          now - session.lastCleanupAttemptAt < RETRY_BACKOFF_MS
+        ) {
+          continue;
+        }
+
+        let storageCleared = true;
+        if (!session.consumed && session.storageId) {
+          const attachedRoom = await ctx.db
+            .query("rooms")
+            .withIndex("by_image_storage", (q) =>
+              q.eq("imageStorageId", session.storageId)
+            )
+            .first();
+          if (!attachedRoom) {
+            try {
+              await ctx.storage.delete(session.storageId);
+            } catch {
+              storageCleared = false;
+              failedDeletes += 1;
+              await ctx.db.patch("uploadSessions", session._id, {
+                retryCount: retries + 1,
+                lastCleanupAttemptAt: now,
+              });
+            }
           }
         }
+        if (storageCleared) {
+          await ctx.db.delete("uploadSessions", session._id);
+          cleanedUploads += 1;
+        }
       }
-      if (storageCleared) {
-        await ctx.db.delete("uploadSessions", session._id);
-        cleanedUploads += 1;
-      }
+
+      if (page.isDone) break;
+      cursor = page.continueCursor;
     }
 
     let cleanedGuests = 0;
@@ -573,7 +617,7 @@ export const cleanupExpiredUploads = internalMutation({
       }
     }
 
-    return { cleanedUploads, failedDeletes, cleanedGuests };
+    return { cleanedUploads, failedDeletes, deadLettered, cleanedGuests };
   },
 });
 

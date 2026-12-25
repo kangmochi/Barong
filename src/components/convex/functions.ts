@@ -10,7 +10,7 @@ import type { Doc, Id } from "@convex/_generated/dataModel";
  * the UI live here as well.
  *
  * Backend map (see docs/HANDOFF_HERMES.md):
- * - rooms:  listDemoRooms, listMyRooms ({ rooms, hasMore }), getRoomBySlug,
+ * - rooms:  listDemoRooms, listMyRooms ({ rooms, nextCursor, isDone }), getRoomBySlug,
  *           createRoom (returns { roomId, slug }), updateRoomSettings
  *           (uploads go through server-bound HTTP POST /upload-room)
  * - pins:   listPinsForRoom, listProductsForPin, listProductsForRoom,

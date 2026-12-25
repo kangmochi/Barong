@@ -10,7 +10,11 @@ import { NextResponse, type NextRequest } from "next/server";
 export async function GET(request: NextRequest): Promise<Response> {
   const requested = request.nextUrl.searchParams.get("returnTo") ?? "/";
   const returnTo =
-    requested.startsWith("/") && !requested.startsWith("//") ? requested : "/";
+    requested.startsWith("/") &&
+    !requested.startsWith("//") &&
+    !requested.startsWith("/\\")
+      ? requested
+      : "/";
 
   try {
     const rawUrl = await getSignInUrl({ returnTo });

@@ -186,13 +186,53 @@ export function StudioWorkspace({
     );
   }
 
+  if (!room && backendStatus === "timeout") {
+    return (
+      <main className="mx-auto flex min-h-screen max-w-2xl flex-col items-center justify-center px-5 py-16">
+        <EmptyState
+          tone="error"
+          title="Backend timeout"
+          description="Could not reach the Convex backend in time to load this room. Your room has not been deleted — refresh to try again."
+          action={
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-[#18120d] transition hover:bg-white/90"
+            >
+              Retry
+            </button>
+          }
+        />
+      </main>
+    );
+  }
+
+  if (!room && backendStatus === "preview") {
+    return (
+      <main className="mx-auto flex min-h-screen max-w-2xl flex-col items-center justify-center px-5 py-16">
+        <EmptyState
+          title="Preview mode"
+          description="Connect the live Convex backend to open custom uploaded rooms, or explore the pre-styled demo rooms."
+          action={
+            <Link
+              href="/studio/bale-bali-living-pavilion"
+              className="rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-[#18120d] transition hover:bg-white/90"
+            >
+              Open demo room
+            </Link>
+          }
+        />
+      </main>
+    );
+  }
+
   if (notFound || !room) {
     return (
       <main className="mx-auto flex min-h-screen max-w-2xl flex-col items-center justify-center px-5 py-16">
         <EmptyState
           tone="error"
           title="Room not found"
-          description={`No room answers to “${slug}”. It may have been removed, or the backend has not been seeded yet.`}
+          description={`No room answers to “${slug}”. It may have been removed or the URL is incorrect.`}
           action={
             <Link
               href="/"
@@ -270,7 +310,13 @@ export function StudioWorkspace({
             : res.withinBudget === false
               ? "closest affordable set found"
               : "best value picks applied";
-        setNotice(`Mastra workflow completed: ${totalLabel} (${budgetNote}).`);
+        const fallbackNote =
+          res.usedPriceFallbackCount > 0
+            ? ` · ${res.usedPriceFallbackCount} pin(s) used closest available price fallback`
+            : "";
+        setNotice(
+          `Mastra workflow completed: ${totalLabel} (${budgetNote}${fallbackNote}).`
+        );
       })
       .catch((err: unknown) => {
         captureBarongError(err, { action: "mastra-optimize", roomId: room._id });

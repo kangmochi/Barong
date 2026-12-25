@@ -1,8 +1,7 @@
 import { v } from "convex/values";
 import { internalMutation, mutation, query } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
-
-const GUEST_TOKEN_RE = /^gst_[a-f0-9]{32}$/;
+import { isValidGuestSession } from "./guestAuth";
 
 function canViewRoom(room: Doc<"rooms">, subject?: string): boolean {
   if (room.isDemo || room.isPublic) return true;
@@ -45,18 +44,10 @@ export const toggleVote = mutation({
       : (args.voterKey?.trim() ?? "").slice(0, 128);
     const now = Date.now();
     if (!identity) {
-      if (!GUEST_TOKEN_RE.test(voterKey)) {
+      const validGuest = await isValidGuestSession(ctx, voterKey);
+      if (!validGuest) {
         throw new Error(
-          "A server-issued guest session or WorkOS sign-in is required to vote."
-        );
-      }
-      const guestSession = await ctx.db
-        .query("guestSessions")
-        .withIndex("by_token", (q) => q.eq("token", voterKey))
-        .first();
-      if (!guestSession || guestSession.expiresAt < now) {
-        throw new Error(
-          "Guest session is invalid or expired. Please refresh to vote."
+          "A valid server-issued guest session or WorkOS sign-in is required to vote."
         );
       }
     }
@@ -164,10 +155,17 @@ export const listRoomVotes = query({
       throw new Error("Not authorized to view this room.");
     }
 
-    const callerKey = (identity?.subject ?? args.voterKey?.trim() ?? "").slice(
-      0,
-      160
-    );
+    let callerKey = "";
+    if (identity?.subject) {
+      callerKey = identity.subject.slice(0, 160);
+    } else if (args.voterKey?.trim()) {
+      // Only expose myVotedProductIds for verified server-minted guest sessions
+      // so fabricated client keys cannot probe another guest's vote state.
+      const validGuest = await isValidGuestSession(ctx, args.voterKey);
+      if (validGuest) {
+        callerKey = args.voterKey.trim().slice(0, 160);
+      }
+    }
 
     const rawProducts = await ctx.db
       .query("products")
@@ -210,27 +208,55 @@ export const listRoomVotes = query({
 });
 
 /**
- * Internal maintenance: backfill `products.voteCount` from existing `votes`
- * rows so legacy records created before atomic counters are 100% consistent.
+ * Internal maintenance: cursor-batched backfill of `products.voteCount` from
+ * existing `votes` rows (zero unbounded `.collect()` calls).
  */
 export const backfillProductVoteCounts = internalMutation({
-  args: {},
+  args: {
+    cursor: v.optional(v.string()),
+    batchSize: v.optional(v.number()),
+  },
   handler: async (
-    ctx
-  ): Promise<{ productsScanned: number; productsUpdated: number }> => {
-    const products = await ctx.db.query("products").collect();
+    ctx,
+    args
+  ): Promise<{
+    productsScanned: number;
+    productsUpdated: number;
+    nextCursor: string | null;
+    isDone: boolean;
+  }> => {
+    const numItems = Math.min(
+      100,
+      Math.max(1, Math.floor(args.batchSize ?? 50))
+    );
+    const page = await ctx.db
+      .query("products")
+      .paginate({ cursor: args.cursor ?? null, numItems });
+
     let productsUpdated = 0;
-    for (const product of products) {
-      const votes = await ctx.db
-        .query("votes")
-        .withIndex("by_product", (q) => q.eq("productId", product._id))
-        .collect();
-      const actualCount = votes.length;
+    for (const product of page.page) {
+      let actualCount = 0;
+      let voteCursor: string | null = null;
+      while (true) {
+        const votePage = await ctx.db
+          .query("votes")
+          .withIndex("by_product", (q) => q.eq("productId", product._id))
+          .paginate({ cursor: voteCursor, numItems: 500 });
+        actualCount += votePage.page.length;
+        if (votePage.isDone) break;
+        voteCursor = votePage.continueCursor;
+      }
       if ((product.voteCount ?? 0) !== actualCount) {
         await ctx.db.patch("products", product._id, { voteCount: actualCount });
         productsUpdated += 1;
       }
     }
-    return { productsScanned: products.length, productsUpdated };
+
+    return {
+      productsScanned: page.page.length,
+      productsUpdated,
+      nextCursor: page.isDone ? null : page.continueCursor,
+      isDone: page.isDone,
+    };
   },
 });

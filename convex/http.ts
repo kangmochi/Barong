@@ -2,22 +2,36 @@ import { httpRouter } from "convex/server";
 import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { detectImageMagicMime } from "../src/lib/ai/image-magic";
+import { readStreamWithLimit } from "../src/lib/ai/stream-limit";
+import { GUEST_TOKEN_RE } from "./guestAuth";
 
 const http = httpRouter();
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ALLOWED_MIME = new Set(["image/jpeg", "image/png", "image/webp"]);
-const GUEST_TOKEN_RE = /^gst_[a-f0-9]{32}$/;
+
+/**
+ * Strict Origin allowlist for Barong browser endpoints.
+ * Rejects third-party cross-origin simple POST requests BEFORE creating
+ * sessions, storing files, or consuming rate-limit quota.
+ */
+function isAllowedOrigin(origin: string): boolean {
+  if (!origin) return false;
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "").replace(/\/+$/, "");
+  if (origin === "https://barong-nu.vercel.app") return true;
+  if (siteUrl.length > 0 && origin === siteUrl) return true;
+  if (/^https:\/\/barong-[a-z0-9-]+-athena-37ed\.vercel\.app$/i.test(origin)) {
+    return true;
+  }
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return true;
+  return false;
+}
 
 function corsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get("origin") ?? "";
-  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "").replace(/\/+$/, "");
-  const allowedOrigin =
-    /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin) ||
-    /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
-    (siteUrl.length > 0 && origin === siteUrl)
-      ? origin
-      : "https://barong-nu.vercel.app";
+  const allowedOrigin = isAllowedOrigin(origin)
+    ? origin
+    : "https://barong-nu.vercel.app";
 
   return {
     "Access-Control-Allow-Origin": allowedOrigin,
@@ -28,11 +42,27 @@ function corsHeaders(request: Request): Record<string, string> {
   };
 }
 
+/**
+ * Reject requests carrying a disallowed browser `Origin` header before any
+ * side effects or quota consumption.
+ */
+function assertBrowserOriginAllowed(request: Request): Response | null {
+  const origin = request.headers.get("origin");
+  if (origin && !isAllowedOrigin(origin)) {
+    return Response.json(
+      { error: "Cross-origin request from disallowed Origin." },
+      { status: 403, headers: corsHeaders(request) }
+    );
+  }
+  return null;
+}
+
 async function hashClientIp(request: Request): Promise<string> {
+  // Prefer Cloudflare's edge-overwritten `cf-connecting-ip` on Convex deployments.
   const rawIp =
-    request.headers.get("cf-connecting-ip") ??
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    request.headers.get("x-real-ip") ??
+    request.headers.get("cf-connecting-ip")?.trim() ||
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    request.headers.get("x-real-ip")?.trim() ||
     "unknown";
   const data = new TextEncoder().encode(`barong_ip_v1:${rawIp}`);
   const digest = await crypto.subtle.digest("SHA-256", data);
@@ -48,79 +78,27 @@ function mintRandomGuestToken(): string {
   return `gst_${hex}`;
 }
 
-/**
- * Stream-read request body with a hard byte limit so chunked/oversized payloads
- * without Content-Length are aborted before consuming excessive memory.
- */
-async function readRequestBytesWithLimit(
-  request: Request,
-  maxBytes: number
-): Promise<
-  | { ok: true; bytes: Uint8Array<ArrayBuffer> }
-  | { ok: false; status: number; error: string }
-> {
-  const declared = Number.parseInt(request.headers.get("content-length") ?? "", 10);
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    return { ok: false, status: 413, error: "Room photo must be 10 MB or smaller." };
-  }
-
-  if (!request.body) {
-    const raw = await request.arrayBuffer();
-    if (raw.byteLength > maxBytes) {
-      return { ok: false, status: 413, error: "Room photo must be 10 MB or smaller." };
-    }
-    return { ok: true, bytes: new Uint8Array(raw) };
-  }
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        return {
-          ok: false,
-          status: 413,
-          error: "Room photo must be 10 MB or smaller.",
-        };
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const combined = new Uint8Array(new ArrayBuffer(total));
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { ok: true, bytes: combined };
-}
-
 http.route({
   path: "/guest-session",
   method: "OPTIONS",
   handler: httpAction(async (_ctx, request) => {
+    const blocked = assertBrowserOriginAllowed(request);
+    if (blocked) return blocked;
     return new Response(null, { status: 204, headers: corsHeaders(request) });
   }),
 });
 
 /**
  * Mints a server-issued, IP-rate-limited guest session token stored in
- * `guestSessions` (24h TTL). Prevents arbitrary client-fabricated keys in
- * `createRoom`, `POST /upload-room`, and `toggleVote`.
+ * `guestSessions` (24h TTL). Rejects non-allowlisted browser Origins first.
  */
 http.route({
   path: "/guest-session",
   method: "POST",
   handler: httpAction(async (ctx, request) => {
+    const blocked = assertBrowserOriginAllowed(request);
+    if (blocked) return blocked;
+
     const headers = corsHeaders(request);
     const ipHash = await hashClientIp(request);
     const windowMs = 60 * 60 * 1000;
@@ -137,7 +115,10 @@ http.route({
     );
     if (!ipLimit.allowed) {
       return Response.json(
-        { error: "Too many guest sessions requested from this network. Try again later." },
+        {
+          error:
+            "Too many guest sessions requested from this network. Try again later.",
+        },
         { status: 429, headers }
       );
     }
@@ -175,23 +156,29 @@ http.route({
   path: "/upload-room",
   method: "OPTIONS",
   handler: httpAction(async (_ctx, request) => {
+    const blocked = assertBrowserOriginAllowed(request);
+    if (blocked) return blocked;
     return new Response(null, { status: 204, headers: corsHeaders(request) });
   }),
 });
 
 /**
  * Server-bound room photo upload endpoint:
- * 1. Validates WorkOS identity OR server-minted `guestSessions` token.
- * 2. Stream-reads body with a hard 10 MB cap (handles chunked bodies safely)
- *    and verifies JPEG/PNG/WebP magic bytes BEFORE storing anything.
- * 3. Enforces per-actor + global ceiling `upload_url` rate limits.
- * 4. Stores the blob via `ctx.storage.store()` and binds `storageId` to
- *    `uploadSessions`; automatically deletes the blob if session insert fails.
+ * 1. Enforces strict Origin allowlist before any work or quota consumption.
+ * 2. Validates WorkOS identity OR server-minted `guestSessions` token.
+ * 3. Stream-reads body via factored `readStreamWithLimit` (hard 10 MB cap, no
+ *    unbounded `arrayBuffer()` fallback) and checks JPEG/PNG/WebP magic bytes.
+ * 4. Enforces per-actor + global ceiling `upload_url` rate limits.
+ * 5. Stores blob and binds `storageId` in `uploadSessions`; on failure deletes
+ *    blob or durably queues an orphan cleanup record for cron retry.
  */
 http.route({
   path: "/upload-room",
   method: "POST",
   handler: httpAction(async (ctx, request) => {
+    const blocked = assertBrowserOriginAllowed(request);
+    if (blocked) return blocked;
+
     const headers = corsHeaders(request);
 
     const identity = await ctx.auth.getUserIdentity();
@@ -199,7 +186,10 @@ http.route({
     if (!identity) {
       if (!guestKey || !GUEST_TOKEN_RE.test(guestKey)) {
         return Response.json(
-          { error: "A valid server-issued guest session or WorkOS sign-in is required." },
+          {
+            error:
+              "A valid server-issued guest session or WorkOS sign-in is required.",
+          },
           { status: 401, headers }
         );
       }
@@ -225,7 +215,11 @@ http.route({
       );
     }
 
-    const bodyRead = await readRequestBytesWithLimit(request, MAX_UPLOAD_BYTES);
+    const bodyRead = await readStreamWithLimit(
+      request.body,
+      request.headers.get("content-length"),
+      MAX_UPLOAD_BYTES
+    );
     if (!bodyRead.ok) {
       return Response.json(
         { error: bodyRead.error },
@@ -248,7 +242,6 @@ http.route({
       );
     }
 
-    // Enforce rate limit AFTER validation so invalid uploads cannot burn quota.
     const windowMs = 60 * 60 * 1000;
     const rlKey = identity
       ? identity.subject.slice(0, 200)
@@ -305,8 +298,24 @@ http.route({
         { status: 200, headers }
       );
     } catch (err) {
-      // Close orphan window: delete the freshly stored blob if session recording fails.
-      await ctx.storage.delete(storageId).catch(() => {});
+      try {
+        await ctx.storage.delete(storageId);
+      } catch (deleteErr) {
+        console.error(
+          "[barong] Compensating storage.delete failed; queueing orphan cleanup",
+          { storageId, error: String(deleteErr) }
+        );
+        await ctx
+          .runMutation(internal.rooms.recordOrphanCleanupFallback, {
+            storageId,
+          })
+          .catch((queueErr) => {
+            console.error("[barong] Failed to queue orphan cleanup record", {
+              storageId,
+              error: String(queueErr),
+            });
+          });
+      }
       return Response.json(
         {
           error:

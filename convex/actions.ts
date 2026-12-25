@@ -91,14 +91,14 @@ function normalizeQuery(query: string): string {
 
 /**
  * Mutation/action authorization:
- * - Demo rooms: strictly read-only for destructive scans/sourcing so visitors
- *   cannot wipe or alter shared demo pins/products; read-only live price
- *   verification (Anchor Browser) is allowed under rate limits.
+ * - Demo rooms: strictly read-only for destructive scans/sourcing; ephemeral
+ *   Anchor Browser verification allowed under rate limits.
  * - Signed-in owned rooms (`ownerId` set): ONLY the owner or a collaborator.
- * - Guest-created rooms (`guestOwnerKey` set): ONLY the creator holding the
- *   matching `guestOwnerKey`.
+ * - Guest-created rooms (`guestOwnerKey` set): ONLY the creator holding an
+ *   active, unexpired server-minted `guestSessions` token matching `guestOwnerKey`.
  */
-function assertRoomAccess(
+async function assertRoomAccess(
+  ctx: ActionCtx,
   room: {
     isDemo: boolean;
     isPublic: boolean;
@@ -112,7 +112,7 @@ function assertRoomAccess(
     allowDemoVerify?: boolean;
     guestKey?: string;
   }
-): void {
+): Promise<void> {
   if (room.isDemo) {
     if (options?.allowDemoVerify && !options?.destructive) return;
     throw new Error(
@@ -133,7 +133,13 @@ function assertRoomAccess(
     options?.guestKey &&
     options.guestKey.trim() === room.guestOwnerKey
   ) {
-    return;
+    const validGuest = await ctx.runQuery(internal.rooms.verifyGuestSession, {
+      token: options.guestKey.trim(),
+    });
+    if (validGuest) return;
+    throw new Error(
+      "Guest session expired. Please refresh or sign in to continue editing."
+    );
   }
   throw new Error("Only the room creator can run AI actions on this room.");
 }
@@ -337,7 +343,7 @@ export const scanRoom = action({
     if (!room) throw new Error("Room not found.");
 
     const identity = await ctx.auth.getUserIdentity();
-    assertRoomAccess(room, identity?.subject, {
+    await assertRoomAccess(ctx, room, identity?.subject, {
       destructive: true,
       guestKey: args.guestKey,
     });
@@ -439,7 +445,7 @@ export const scanPoint = action({
     if (!room) throw new Error("Room not found.");
 
     const identity = await ctx.auth.getUserIdentity();
-    assertRoomAccess(room, identity?.subject, {
+    await assertRoomAccess(ctx, room, identity?.subject, {
       destructive: true,
       guestKey: args.guestKey,
     });
@@ -756,7 +762,7 @@ export const verifyProductLive = action({
     const { product, room } = context;
 
     const identity = await ctx.auth.getUserIdentity();
-    assertRoomAccess(room, identity?.subject, {
+    await assertRoomAccess(ctx, room, identity?.subject, {
       allowDemoVerify: true,
       guestKey: args.guestKey,
     });
@@ -917,6 +923,7 @@ export const runMastraSourcing = action({
     totalUsd: number;
     withinBudget?: boolean;
     verifiedCount: number;
+    usedPriceFallbackCount: number;
   }> => {
     const room = await ctx.runQuery(internal.rooms.getRoomForScan, {
       roomId: args.roomId,
@@ -924,7 +931,7 @@ export const runMastraSourcing = action({
     if (!room) throw new Error("Room not found.");
 
     const identity = await ctx.auth.getUserIdentity();
-    assertRoomAccess(room, identity?.subject, {
+    await assertRoomAccess(ctx, room, identity?.subject, {
       destructive: true,
       guestKey: args.guestKey,
     });
@@ -1071,6 +1078,7 @@ export const runMastraSourcing = action({
 
       const savedByVariantKey = new Map<string, Id<"products">>();
       let persistedTotalUsd = 0;
+      let usedPriceFallbackCount = 0;
       for (let index = 0; index < output.pins.length; index += 1) {
         const pinId = pinIds[index];
         const pin = output.pins[index];
@@ -1090,6 +1098,8 @@ export const runMastraSourcing = action({
           productIds: Id<"products">[];
           selectedProductId: Id<"products"> | null;
           selectedPriceUsd: number;
+          usedPriceFallback: boolean;
+          fallbackReason?: "price_mismatch" | "url_not_found";
           saved: Array<{
             productId: Id<"products">;
             productUrl: string;
@@ -1104,6 +1114,7 @@ export const runMastraSourcing = action({
             ? {
                 recommendedProductUrl: pin.recommended.productUrl,
                 recommendedProductKey: {
+                  ...(pin.recommendedKind ? { kind: pin.recommendedKind } : {}),
                   productUrl: pin.recommended.productUrl,
                   priceUsd: pin.recommended.priceUsd,
                 },
@@ -1112,6 +1123,9 @@ export const runMastraSourcing = action({
           products,
         });
         persistedTotalUsd += stored.selectedPriceUsd;
+        if (stored.usedPriceFallback) {
+          usedPriceFallbackCount += 1;
+        }
         for (const entry of stored.saved) {
           savedByVariantKey.set(
             productVariantKey(entry.kind, entry.productUrl, entry.priceUsd),
@@ -1191,6 +1205,7 @@ export const runMastraSourcing = action({
         totalUsd: number;
         withinBudget?: boolean;
         verifiedCount: number;
+        usedPriceFallbackCount: number;
       } = {
         roomId: args.roomId,
         roomStyleSummary: output.roomStyleSummary,
@@ -1198,6 +1213,7 @@ export const runMastraSourcing = action({
         pinIds,
         totalUsd: roundedTotalUsd,
         verifiedCount,
+        usedPriceFallbackCount,
       };
       if (args.budgetLimitUsd !== undefined) {
         summary.withinBudget = roundedTotalUsd <= args.budgetLimitUsd;
@@ -1239,7 +1255,7 @@ export const sourceAlternativesForPin = action({
     if (!context) throw new Error("Pin not found.");
 
     const identity = await ctx.auth.getUserIdentity();
-    assertRoomAccess(context.room, identity?.subject, {
+    await assertRoomAccess(ctx, context.room, identity?.subject, {
       destructive: true,
       guestKey: args.guestKey,
     });

@@ -4,14 +4,17 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import {
   ArrowLeft,
   ArrowRight,
+  Eye,
   FolderOpen,
   LayoutGrid,
+  Loader2,
   Lock,
   Upload,
 } from "lucide-react";
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AuthControls } from "@/components/auth/AuthControls";
+import type { RoomDoc } from "@/components/convex/functions";
 import { useMyRooms } from "@/components/convex/hooks";
 import { sanitizeImageUrl } from "@/components/product/url";
 import { BatikBackdrop } from "@/components/ui/BatikPattern";
@@ -23,14 +26,56 @@ import {
   type CurrencyCode,
 } from "@/types/barong";
 
+const PAGE_SIZE = 24;
+
 /**
  * Saved personal rooms dashboard for WorkOS-authenticated users (`/studio/mine`).
- * Subscribes live to Convex `rooms:listMyRooms` with Load More pagination.
+ * Uses true Convex cursor pagination (`nextCursor`) with no hard 100-room cap
+ * and explicit `preview`, `timeout`, `loading`, and `empty` states.
  */
 export function MyRoomsView() {
   const { user, loading: authLoading } = useAuth();
-  const [limit, setLimit] = useState(24);
-  const { rooms, hasMore, isLoading, backendStatus } = useMyRooms(limit);
+  const [activeCursor, setActiveCursor] = useState<string | null>(null);
+  const [pagesByCursor, setPagesByCursor] = useState<Record<string, RoomDoc[]>>({});
+  const [cursorOrder, setCursorOrder] = useState<string[]>(["__first__"]);
+
+  const { rooms: currentPageRooms, nextCursor, isDone, isLoading, backendStatus } =
+    useMyRooms(activeCursor, PAGE_SIZE);
+
+  // Reset accumulated pages when signed-in user identity changes.
+  useEffect(() => {
+    setActiveCursor(null);
+    setPagesByCursor({});
+    setCursorOrder(["__first__"]);
+  }, [user?.id]);
+
+  // Cache each loaded cursor page live as Convex updates arrive.
+  useEffect(() => {
+    if (isLoading || backendStatus === "preview" || backendStatus === "timeout") {
+      return;
+    }
+    const key = activeCursor ?? "__first__";
+    setPagesByCursor((prev) => ({ ...prev, [key]: currentPageRooms }));
+    setCursorOrder((prev) => (prev.includes(key) ? prev : [...prev, key]));
+  }, [activeCursor, currentPageRooms, isLoading, backendStatus]);
+
+  const rooms = useMemo(() => {
+    const seen = new Set<string>();
+    const combined: RoomDoc[] = [];
+    for (const key of cursorOrder) {
+      const page = pagesByCursor[key] ?? [];
+      for (const room of page) {
+        if (seen.has(room._id)) continue;
+        seen.add(room._id);
+        combined.push(room);
+      }
+    }
+    return combined;
+  }, [cursorOrder, pagesByCursor]);
+
+  const initialLoading =
+    isLoading && activeCursor === null && rooms.length === 0;
+  const loadingMore = isLoading && activeCursor !== null;
 
   return (
     <div className="relative min-h-screen overflow-hidden">
@@ -68,7 +113,7 @@ export function MyRoomsView() {
           </div>
         </div>
 
-        {/* Auth gate */}
+        {/* Auth & Backend State Gates */}
         {authLoading ? (
           <div className="mt-10 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
             <Skeleton className="h-72 rounded-3xl" />
@@ -84,7 +129,7 @@ export function MyRoomsView() {
               action={
                 <div className="flex flex-wrap items-center justify-center gap-3">
                   <a
-                    href="/sign-in"
+                    href="/sign-in?returnTo=/studio/mine"
                     className="rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-[#18120d] shadow transition hover:bg-white/90"
                   >
                     Sign in with WorkOS
@@ -99,15 +144,40 @@ export function MyRoomsView() {
               }
             />
           </div>
+        ) : backendStatus === "preview" ? (
+          <div className="mx-auto mt-14 max-w-lg">
+            <EmptyState
+              icon={<Eye className="h-6 w-6 text-[#c9a25e]" aria-hidden="true" />}
+              title="Preview mode — backend not configured"
+              description="Saved rooms require the live Convex backend (NEXT_PUBLIC_CONVEX_URL). Explore the demo rooms or connect Convex to load your personal library."
+              action={
+                <Link
+                  href="/studio/bale-bali-living-pavilion"
+                  className="rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-[#18120d] shadow transition hover:bg-white/90"
+                >
+                  Open demo room
+                </Link>
+              }
+            />
+          </div>
         ) : backendStatus === "timeout" ? (
           <div className="mx-auto mt-14 max-w-lg">
             <EmptyState
               tone="error"
-              title="Could not reach Convex backend"
-              description="Loading your saved rooms timed out. Refresh the page or check your connection."
+              title="Backend timeout"
+              description="Could not reach the Convex backend in time to load your saved rooms. Refresh to try again."
+              action={
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-[#18120d] shadow transition hover:bg-white/90"
+                >
+                  Retry
+                </button>
+              }
             />
           </div>
-        ) : isLoading ? (
+        ) : initialLoading ? (
           <div className="mt-10 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
             <Skeleton className="h-72 rounded-3xl" />
             <Skeleton className="h-72 rounded-3xl" />
@@ -118,7 +188,7 @@ export function MyRoomsView() {
             <EmptyState
               icon={<FolderOpen className="h-6 w-6 text-[#c9a25e]" aria-hidden="true" />}
               title="No saved rooms yet"
-              description="Upload your first room photo while signed in. Mistral 5 Flash will pin every piece, Firecrawl and Mastra will source real store alternatives, and your room will appear here automatically."
+              description="My Rooms shows rooms uploaded while signed in with WorkOS. Upload your first room photo to scan, source, and save it here automatically."
               action={
                 <Link
                   href="/studio/new"
@@ -137,6 +207,7 @@ export function MyRoomsView() {
               <span className="font-medium text-white/85">
                 {user.firstName ? `${user.firstName} (${user.email})` : user.email}
               </span>
+              {" · "}WorkOS account rooms only (guest rooms stay bound to your browser session).
             </p>
 
             <div className="mt-5 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
@@ -194,14 +265,18 @@ export function MyRoomsView() {
               })}
             </div>
 
-            {hasMore ? (
+            {!isDone && nextCursor ? (
               <div className="mt-8 flex justify-center">
                 <button
                   type="button"
-                  onClick={() => setLimit((prev) => Math.min(100, prev + 24))}
-                  className="rounded-full border border-white/15 bg-white/5 px-5 py-2 text-xs font-semibold text-white/85 transition hover:bg-white/10"
+                  disabled={loadingMore}
+                  onClick={() => setActiveCursor(nextCursor)}
+                  className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-5 py-2 text-xs font-semibold text-white/85 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  Load more rooms
+                  {loadingMore ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : null}
+                  {loadingMore ? "Loading…" : "Load more rooms"}
                 </button>
               </div>
             ) : null}

@@ -1,14 +1,15 @@
 /**
- * BARONG — Shared Product Deduplication & Selection Persistence Helper
+ * BARONG — Shared Product Deduplication & Kind-Aware Selection Persistence Helper
  *
- * Used directly by `convex/pins.ts` (`storeSourcedProducts`) and verified by
- * `scripts/security-check.ts` so variant pricing on identical canonical URLs
- * (e.g. a $100 match and a $50 dupe on the same URL) is never dropped and the
- * Mastra optimizer's recommended selection is preserved 1:1.
+ * Used directly by `convex/pins.ts` (`storeSourcedProducts`),
+ * `src/lib/ai/mastra-agent.ts`, `convex/actions.ts`, and verified by
+ * `scripts/security-check.ts`.
  */
 
+export type ProductKind = "match" | "dupe";
+
 export interface PersistableProductCandidate {
-  kind: "match" | "dupe";
+  kind: ProductKind;
   productUrl: string;
   priceUsd: number;
 }
@@ -16,17 +17,26 @@ export interface PersistableProductCandidate {
 export interface PersistedProductRef {
   productId: string;
   productUrl: string;
-  kind: "match" | "dupe";
+  kind: ProductKind;
   priceUsd: number;
 }
 
 export interface RecommendedProductKey {
+  kind?: ProductKind;
   productUrl: string;
   priceUsd?: number;
 }
 
+export type FallbackReason = "price_mismatch" | "url_not_found";
+
+export interface SelectionResolution<T extends PersistedProductRef> {
+  selected: T | null;
+  usedPriceFallback: boolean;
+  fallbackReason?: FallbackReason;
+}
+
 export function productVariantKey(
-  kind: "match" | "dupe",
+  kind: ProductKind,
   productUrl: string,
   priceUsd: number
 ): string {
@@ -36,8 +46,7 @@ export function productVariantKey(
 
 /**
  * Filter invalid entries and deduplicate by composite `(kind, url, priceUsd)`
- * so cheaper alternatives or distinct price tiers on the same canonical URL
- * are retained instead of being dropped by a URL-only set.
+ * so distinct kinds or price tiers on the same canonical URL are preserved.
  */
 export function filterAndDedupeProductCandidates<
   T extends PersistableProductCandidate,
@@ -56,18 +65,13 @@ export function filterAndDedupeProductCandidates<
   return kept;
 }
 
-export interface SelectionResolution<T extends PersistedProductRef> {
-  selected: T | null;
-  usedPriceFallback: boolean;
-}
-
 /**
- * Resolve which persisted product should be selected for a pin, explicitly
- * reporting whether a cheapest-variant price fallback occurred:
- * 1. Exact `(productUrl, priceUsd)` match against Mastra's recommendation.
- * 2. Cheapest entry matching `recommended.productUrl` (`usedPriceFallback: true`).
- * 3. Previously kept selection (when not replacing all).
- * 4. First `match`, or first saved entry.
+ * Kind-aware resolution of the persisted selected product with explicit
+ * fallback metadata:
+ * 1. Exact `(kind, productUrl, priceUsd)` match against recommendation -> `usedPriceFallback: false`.
+ * 2. Matching URL (preferring matching `kind`) with missing exact price -> cheapest entry + `usedPriceFallback: true, fallbackReason: "price_mismatch"`.
+ * 3. Recommendation URL not found in persisted set -> keptSelected / first match / first saved + `usedPriceFallback: true, fallbackReason: "url_not_found"`.
+ * 4. No recommendation supplied -> keptSelected / first match / first saved + `usedPriceFallback: false`.
  */
 export function resolveSelectedPersistedProductWithMeta<
   T extends PersistedProductRef,
@@ -86,25 +90,61 @@ export function resolveSelectedPersistedProductWithMeta<
       (entry) => entry.productUrl.trim().toLowerCase() === targetUrl
     );
     if (urlMatches.length > 0) {
+      const kindScoped = options.recommended.kind
+        ? urlMatches.filter((entry) => entry.kind === options.recommended!.kind)
+        : urlMatches;
+      const pool = kindScoped.length > 0 ? kindScoped : urlMatches;
+      const kindMismatched = Boolean(
+        options.recommended.kind && kindScoped.length === 0
+      );
+
       if (
         options.recommended.priceUsd !== undefined &&
         Number.isFinite(options.recommended.priceUsd)
       ) {
         const targetPrice = Math.round(options.recommended.priceUsd * 100) / 100;
-        const exact = urlMatches.find(
+        const exact = pool.find(
           (entry) => Math.abs(entry.priceUsd - targetPrice) < 0.01
         );
-        if (exact) return { selected: exact, usedPriceFallback: false };
+        if (exact) {
+          return {
+            selected: exact,
+            usedPriceFallback: kindMismatched,
+            ...(kindMismatched ? { fallbackReason: "price_mismatch" } : {}),
+          };
+        }
+        const cheapest = pool.reduce((best, entry) =>
+          entry.priceUsd < best.priceUsd ? entry : best
+        );
+        return {
+          selected: cheapest,
+          usedPriceFallback: true,
+          fallbackReason: "price_mismatch",
+        };
       }
-      // Explicit fallback to the cheapest variant on that URL when exact price wasn't found.
-      const cheapest = urlMatches.reduce((best, entry) =>
+
+      const cheapest = pool.reduce((best, entry) =>
         entry.priceUsd < best.priceUsd ? entry : best
       );
       return {
         selected: cheapest,
-        usedPriceFallback: options.recommended.priceUsd !== undefined,
+        usedPriceFallback: kindMismatched,
+        ...(kindMismatched ? { fallbackReason: "price_mismatch" } : {}),
       };
     }
+
+    // Recommendation URL was not present in persisted products -> explicit fallback.
+    const fallbackSelected =
+      (options.keptSelectedId
+        ? saved.find((entry) => entry.productId === options.keptSelectedId)
+        : undefined) ??
+      saved.find((entry) => entry.kind === "match") ??
+      saved[0];
+    return {
+      selected: fallbackSelected,
+      usedPriceFallback: true,
+      fallbackReason: "url_not_found",
+    };
   }
 
   if (options.keptSelectedId) {

@@ -36,6 +36,8 @@ import {
   productVariantKey,
   resolveSelectedPersistedProductWithMeta,
 } from "../src/lib/ai/product-persistence";
+import { readStreamWithLimit } from "../src/lib/ai/stream-limit";
+import { GUEST_TOKEN_RE } from "../convex/guestAuth";
 import { DEMO_ROOMS, getDemoRoomDetail } from "../src/components/convex/demo-data";
 import { sanitizeExternalUrl, sanitizeImageUrl } from "../src/components/product/url";
 import { formatCurrency, SourcedProductSchema } from "../src/types/barong";
@@ -156,6 +158,46 @@ async function main() {
   } finally {
     server.close();
   }
+
+  // 3b. Direct production `readStreamWithLimit` tests (RC-06: chunked 10 MiB+1 without Content-Length, exact 10 MiB, null body)
+  const TEN_MIB = 10 * 1024 * 1024;
+  const makeChunkedStream = (totalBytes: number, chunkSize = 256 * 1024) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        let sent = 0;
+        while (sent < totalBytes) {
+          const size = Math.min(chunkSize, totalBytes - sent);
+          controller.enqueue(new Uint8Array(size));
+          sent += size;
+        }
+        controller.close();
+      },
+    });
+
+  const nullBodyRes = await readStreamWithLimit(null, null, TEN_MIB);
+  assert.equal(nullBodyRes.ok, false);
+  if (!nullBodyRes.ok) assert.equal(nullBodyRes.status, 400);
+
+  const oversizedChunkedRes = await readStreamWithLimit(
+    makeChunkedStream(TEN_MIB + 1),
+    null, // no Content-Length header
+    TEN_MIB
+  );
+  assert.equal(oversizedChunkedRes.ok, false, "Chunked 10 MiB + 1 without Content-Length must fail");
+  if (!oversizedChunkedRes.ok) assert.equal(oversizedChunkedRes.status, 413);
+
+  const exactLimitRes = await readStreamWithLimit(
+    makeChunkedStream(TEN_MIB),
+    null,
+    TEN_MIB
+  );
+  assert.equal(exactLimitRes.ok, true, "Exact 10 MiB chunked stream must pass");
+  if (exactLimitRes.ok) assert.equal(exactLimitRes.bytes.byteLength, TEN_MIB);
+
+  // 3c. Guest session token format guard (RC-04)
+  assert.equal(GUEST_TOKEN_RE.test("guest_1234567890abcdef"), false);
+  assert.equal(GUEST_TOKEN_RE.test("gst_nothex000000000000000000000000"), false);
+  assert.equal(GUEST_TOKEN_RE.test("gst_e3c265367a4255e10e7e8a440a15fd4d"), true);
 
   // 4. Dot-boundary store naming
   assert.equal(storeNameFromUrl("https://www.ikea.com/us/en/p/foo-123/"), "IKEA");
@@ -374,19 +416,108 @@ async function main() {
 
   // Exact price match -> usedPriceFallback must be false
   const exactRes = resolveSelectedPersistedProductWithMeta(savedRefs, {
-    recommended: { productUrl: SHARED_URL, priceUsd: 50 },
+    recommended: { kind: "dupe", productUrl: SHARED_URL, priceUsd: 50 },
     keptSelectedId: staleKept.productId,
   });
   assert.equal(exactRes.selected?.priceUsd, 50);
+  assert.equal(exactRes.selected?.kind, "dupe");
   assert.equal(exactRes.usedPriceFallback, false);
 
-  // Missing exact recommended price ($75) -> explicit fallback to cheapest ($50) with usedPriceFallback: true
+  // Missing exact recommended price ($75) -> explicit fallback to cheapest ($50) with fallbackReason
   const fallbackRes = resolveSelectedPersistedProductWithMeta(savedRefs, {
-    recommended: { productUrl: SHARED_URL, priceUsd: 75 },
+    recommended: { kind: "dupe", productUrl: SHARED_URL, priceUsd: 75 },
     keptSelectedId: staleKept.productId,
   });
   assert.equal(fallbackRes.selected?.priceUsd, 50);
   assert.equal(fallbackRes.usedPriceFallback, true);
+  assert.equal(fallbackRes.fallbackReason, "price_mismatch");
+
+  // Missing recommendation URL -> explicit url_not_found fallback (RC-02)
+  const missingUrlRes = resolveSelectedPersistedProductWithMeta(savedRefs, {
+    recommended: {
+      kind: "dupe",
+      productUrl: "https://www.ikea.com/us/en/p/nonexistent-999/",
+      priceUsd: 40,
+    },
+    keptSelectedId: staleKept.productId,
+  });
+  assert.equal(missingUrlRes.usedPriceFallback, true);
+  assert.equal(missingUrlRes.fallbackReason, "url_not_found");
+
+  // Same URL AND identical price ($80) for BOTH match and dupe (RC-03 kind-aware disambiguation)
+  const SAME_PRICE_URL = "https://www.ikea.com/us/en/p/same-price-lamp-80/";
+  const samePriceSaved = [
+    { productId: "id_match_80", productUrl: SAME_PRICE_URL, kind: "match" as const, priceUsd: 80 },
+    { productId: "id_dupe_80", productUrl: SAME_PRICE_URL, kind: "dupe" as const, priceUsd: 80 },
+  ];
+  const pickMatch = resolveSelectedPersistedProductWithMeta(samePriceSaved, {
+    recommended: { kind: "match", productUrl: SAME_PRICE_URL, priceUsd: 80 },
+  });
+  const pickDupe = resolveSelectedPersistedProductWithMeta(samePriceSaved, {
+    recommended: { kind: "dupe", productUrl: SAME_PRICE_URL, priceUsd: 80 },
+  });
+  assert.equal(pickMatch.selected?.productId, "id_match_80");
+  assert.equal(pickMatch.usedPriceFallback, false);
+  assert.equal(pickDupe.selected?.productId, "id_dupe_80");
+  assert.equal(pickDupe.usedPriceFallback, false);
+
+  // Duplicate pin labels in optimizeBudgetSelection preserve exact pinIndex & recommendedKind (RC-03)
+  const dupLabelOpt = optimizeBudgetSelection(
+    [
+      {
+        item: {
+          label: "Pendant Lamp",
+          category: "lighting",
+          xPercent: 30,
+          yPercent: 20,
+          searchQuery: "pendant lamp",
+        },
+        matches: [
+          {
+            title: "Lamp A Match",
+            storeName: "IKEA",
+            productUrl: SAME_PRICE_URL,
+            priceUsd: 80,
+            tier: "balanced",
+          },
+        ],
+        dupes: [],
+      },
+      {
+        item: {
+          label: "Pendant Lamp",
+          category: "lighting",
+          xPercent: 70,
+          yPercent: 20,
+          searchQuery: "pendant lamp",
+        },
+        matches: [
+          {
+            title: "Lamp B Match",
+            storeName: "IKEA",
+            productUrl: "https://www.ikea.com/us/en/p/lamp-b-200/",
+            priceUsd: 200,
+            tier: "designer",
+          },
+        ],
+        dupes: [
+          {
+            title: "Lamp B Dupe",
+            storeName: "IKEA",
+            productUrl: SAME_PRICE_URL,
+            priceUsd: 80,
+            tier: "budget",
+            savingsPercent: 60,
+          },
+        ],
+      },
+    ],
+    200
+  );
+  assert.equal(dupLabelOpt.selectionsWithMeta[0]?.pinIndex, 0);
+  assert.equal(dupLabelOpt.selectionsWithMeta[0]?.recommendedKind, "match");
+  assert.equal(dupLabelOpt.selectionsWithMeta[1]?.pinIndex, 1);
+  assert.equal(dupLabelOpt.selectionsWithMeta[1]?.recommendedKind, "dupe");
 
   // VariantKey verification mapping distinguishes $100 match vs $50 dupe on identical URL
   const variantMap = new Map<string, string>();

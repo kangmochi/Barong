@@ -4,13 +4,16 @@ import {
   internalQuery,
   mutation,
   query,
+  type MutationCtx,
 } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
+import { isValidGuestSession } from "./guestAuth";
 import {
   filterAndDedupeProductCandidates,
   productVariantKey,
-  resolveSelectedPersistedProduct,
+  resolveSelectedPersistedProductWithMeta,
+  type FallbackReason,
 } from "../src/lib/ai/product-persistence";
 
 const PIN_CATEGORIES = [
@@ -31,11 +34,12 @@ function canViewRoom(room: Doc<"rooms">, subject?: string): boolean {
   return room.ownerId === subject || room.collaboratorIds.includes(subject);
 }
 
-function canEditPins(
+async function canEditPins(
+  ctx: Pick<MutationCtx, "db">,
   room: Doc<"rooms">,
   subject?: string,
   guestKey?: string
-): boolean {
+): Promise<boolean> {
   // Demo rooms are strictly read-only on the server so visitors cannot corrupt
   // shared demo state (interactive swaps/staging on demos stay client-local).
   if (room.isDemo) return false;
@@ -43,9 +47,11 @@ function canEditPins(
     if (!subject) return false;
     return room.ownerId === subject || room.collaboratorIds.includes(subject);
   }
-  return Boolean(
-    room.guestOwnerKey && guestKey && guestKey.trim() === room.guestOwnerKey
-  );
+  if (!room.guestOwnerKey || !guestKey || guestKey.trim() !== room.guestOwnerKey) {
+    return false;
+  }
+  // Enforce active server-minted guest session (uniformly rejects expired & legacy keys).
+  return await isValidGuestSession(ctx, guestKey);
 }
 
 function assertCategory(category: string): void {
@@ -127,11 +133,11 @@ export const addManualPin = mutation({
     const room = await ctx.db.get("rooms", args.roomId);
     if (!room) throw new Error("Room not found.");
     const identity = await ctx.auth.getUserIdentity();
-    if (!canEditPins(room, identity?.subject, args.guestKey)) {
+    if (!(await canEditPins(ctx, room, identity?.subject, args.guestKey))) {
       throw new Error(
         room.isDemo
           ? "Demo rooms are read-only. Upload your own room to save pins."
-          : "Only the room creator or a collaborator can add pins."
+          : "Only the room creator (with an active session) or a collaborator can add pins."
       );
     }
 
@@ -250,11 +256,11 @@ export const selectProductForPin = mutation({
     const room = await ctx.db.get("rooms", pin.roomId);
     if (!room) throw new Error("Room not found.");
     const identity = await ctx.auth.getUserIdentity();
-    if (!canEditPins(room, identity?.subject, args.guestKey)) {
+    if (!(await canEditPins(ctx, room, identity?.subject, args.guestKey))) {
       throw new Error(
         room.isDemo
           ? "Demo rooms are read-only on the server."
-          : "Only the room owner or a collaborator can pick products."
+          : "Only the room creator (with an active session) or a collaborator can pick products."
       );
     }
     const product = await ctx.db.get("products", args.productId);
@@ -279,8 +285,10 @@ export const deletePin = mutation({
     const room = await ctx.db.get("rooms", pin.roomId);
     if (!room) throw new Error("Room not found.");
     const identity = await ctx.auth.getUserIdentity();
-    if (!canEditPins(room, identity?.subject, args.guestKey)) {
-      throw new Error("Only the room owner or a collaborator can delete pins.");
+    if (!(await canEditPins(ctx, room, identity?.subject, args.guestKey))) {
+      throw new Error(
+        "Only the room creator (with an active session) or a collaborator can delete pins."
+      );
     }
 
     while (true) {
@@ -526,6 +534,7 @@ export const storeSourcedProducts = internalMutation({
     recommendedProductUrl: v.optional(v.string()),
     recommendedProductKey: v.optional(
       v.object({
+        kind: v.optional(v.union(v.literal("match"), v.literal("dupe"))),
         productUrl: v.string(),
         priceUsd: v.number(),
       })
@@ -560,6 +569,8 @@ export const storeSourcedProducts = internalMutation({
     productIds: Id<"products">[];
     selectedProductId: Id<"products"> | null;
     selectedPriceUsd: number;
+    usedPriceFallback: boolean;
+    fallbackReason?: FallbackReason;
     saved: Array<{
       productId: Id<"products">;
       productUrl: string;
@@ -700,10 +711,11 @@ export const storeSourcedProducts = internalMutation({
       (args.recommendedProductUrl
         ? { productUrl: args.recommendedProductUrl }
         : undefined);
-    const selectedEntry = resolveSelectedPersistedProduct(saved, {
+    const resolution = resolveSelectedPersistedProductWithMeta(saved, {
       recommended,
       keptSelectedId: keepId,
     });
+    const selectedEntry = resolution.selected;
 
     const selectedProductId = selectedEntry?.productId ?? null;
     const selectedPriceUsd = selectedEntry?.priceUsd ?? 0;
@@ -718,7 +730,16 @@ export const storeSourcedProducts = internalMutation({
         sourcingStatus: "error",
       });
     }
-    return { productIds, selectedProductId, selectedPriceUsd, saved };
+    return {
+      productIds,
+      selectedProductId,
+      selectedPriceUsd,
+      usedPriceFallback: resolution.usedPriceFallback,
+      ...(resolution.fallbackReason
+        ? { fallbackReason: resolution.fallbackReason }
+        : {}),
+      saved,
+    };
   },
 });
 

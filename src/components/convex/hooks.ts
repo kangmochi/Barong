@@ -68,17 +68,23 @@ function useLoadingTimedOut(isWaiting: boolean): boolean {
   return timedOut;
 }
 
+/**
+ * Fallback view model when Convex is unconfigured ("preview") or timed out
+ * ("timeout"). NEVER converts a timeout or preview miss on a custom user room
+ * slug into `notFound: true` — `notFound` is reserved strictly for a live
+ * backend answering `null`.
+ */
 function fixtureState(
   slug: string,
-  backendStatus: BackendStatus
+  backendStatus: "preview" | "timeout"
 ): RoomDetailState {
   const fixture = getDemoRoomDetail(slug);
   return {
     detail: fixture,
     isLoading: false,
-    notFound: fixture === null,
+    notFound: false,
     isLive: false,
-    backendStatus: fixture ? backendStatus : "not_found",
+    backendStatus,
   };
 }
 
@@ -137,16 +143,22 @@ export function useDemoRooms(): {
   }, [query, timedOut]);
 }
 
-export function useMyRooms(limit = 24): {
+export function useMyRooms(
+  cursor: string | null = null,
+  numItems = 24
+): {
   rooms: RoomDoc[];
-  hasMore: boolean;
+  nextCursor: string | null;
+  isDone: boolean;
   isLoading: boolean;
   isLive: boolean;
   backendStatus: BackendStatus;
 } {
   const query = useQuery(
     roomFunctions.listMyRooms,
-    isConvexConfigured ? { limit } : "skip"
+    isConvexConfigured
+      ? { ...(cursor ? { cursor } : {}), numItems }
+      : "skip"
   );
   const timedOut = useLoadingTimedOut(isConvexConfigured && query === undefined);
 
@@ -154,7 +166,8 @@ export function useMyRooms(limit = 24): {
     if (!isConvexConfigured) {
       return {
         rooms: [],
-        hasMore: false,
+        nextCursor: null,
+        isDone: true,
         isLoading: false,
         isLive: false,
         backendStatus: "preview",
@@ -163,7 +176,8 @@ export function useMyRooms(limit = 24): {
     if (timedOut) {
       return {
         rooms: [],
-        hasMore: false,
+        nextCursor: null,
+        isDone: true,
         isLoading: false,
         isLive: false,
         backendStatus: "timeout",
@@ -172,7 +186,8 @@ export function useMyRooms(limit = 24): {
     if (query === undefined) {
       return {
         rooms: [],
-        hasMore: false,
+        nextCursor: null,
+        isDone: false,
         isLoading: true,
         isLive: true,
         backendStatus: "live",
@@ -181,7 +196,8 @@ export function useMyRooms(limit = 24): {
     const rooms = normalizeRoomList(query.rooms);
     return {
       rooms,
-      hasMore: Boolean(query.hasMore),
+      nextCursor: query.nextCursor ?? null,
+      isDone: Boolean(query.isDone),
       isLoading: false,
       isLive: true,
       backendStatus: rooms.length === 0 ? "empty" : "live",

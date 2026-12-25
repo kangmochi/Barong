@@ -163,6 +163,8 @@ export default defineSchema({
     consumed: v.boolean(),
     storageId: v.optional(v.id("_storage")),
     roomId: v.optional(v.id("rooms")),
+    retryCount: v.optional(v.number()),
+    lastCleanupAttemptAt: v.optional(v.number()),
     expiresAt: v.number(),
     createdAt: v.number(),
   })

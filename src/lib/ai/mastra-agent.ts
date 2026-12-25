@@ -52,6 +52,7 @@ const PinSourcingSchema = z.object({
   matches: z.array(SourcedProductSchema),
   dupes: z.array(DupeProductSchema),
   recommended: SourcedProductSchema.optional(),
+  recommendedKind: z.enum(["match", "dupe"]).optional(),
 });
 
 const SourceStepOutputSchema = z.object({
@@ -122,38 +123,53 @@ function pickPrimaryMatch(matches: SourcedProduct[]): SourcedProduct | undefined
   );
 }
 
+interface TaggedCandidate {
+  product: SourcedProduct;
+  kind: "match" | "dupe";
+}
+
 function cheapestCandidate(
   matches: SourcedProduct[],
   dupes: DupeProduct[]
-): SourcedProduct | undefined {
-  const candidates: SourcedProduct[] = [...matches, ...dupes];
+): TaggedCandidate | undefined {
+  const candidates: TaggedCandidate[] = [
+    ...matches.map((product) => ({ product, kind: "match" as const })),
+    ...dupes.map((product) => ({ product, kind: "dupe" as const })),
+  ];
   if (candidates.length === 0) return undefined;
-  return candidates.reduce((lowest, product) =>
-    product.priceUsd < lowest.priceUsd ? product : lowest
+  return candidates.reduce((lowest, candidate) =>
+    candidate.product.priceUsd < lowest.product.priceUsd ? candidate : lowest
   );
 }
 
 function chooseRecommendedForPin(pin: {
   matches: SourcedProduct[];
   dupes: DupeProduct[];
-}): SourcedProduct | undefined {
+}): TaggedCandidate | undefined {
   const primary = pickPrimaryMatch(pin.matches);
   if (primary && pin.matches.length > 0) {
     const bestDupe = rankDupesBySavings(pin.dupes)[0];
-    if (bestDupe && bestDupe.savingsPercent >= 45) return bestDupe;
-    return primary;
+    if (bestDupe && bestDupe.savingsPercent >= 45) {
+      return { product: bestDupe, kind: "dupe" };
+    }
+    return { product: primary, kind: "match" };
   }
-  return rankDupesBySavings(pin.dupes)[0] ?? cheapestCandidate(pin.matches, pin.dupes);
+  const bestDupe = rankDupesBySavings(pin.dupes)[0];
+  if (bestDupe) return { product: bestDupe, kind: "dupe" };
+  return cheapestCandidate(pin.matches, pin.dupes);
 }
 
 export interface BudgetSelection {
+  pinIndex: number;
   item: VisionPinItem;
   recommended: SourcedProduct;
+  recommendedKind: "match" | "dupe";
   wasDowngraded: boolean;
 }
 
 export interface BudgetOptimizationResult {
   selections: Array<SourcedProduct | undefined>;
+  selectionKinds: Array<"match" | "dupe" | undefined>;
   selectionsWithMeta: BudgetSelection[];
   totalUsd: number;
   withinBudget?: boolean;
@@ -162,7 +178,8 @@ export interface BudgetOptimizationResult {
 /**
  * Greedy budget optimization: start from each pin's preferred product, then
  * downgrade the pins with the largest savings to the cheapest option until the
- * total fits inside the room budget.
+ * total fits inside the room budget. Preserves exact `recommendedKind` without
+ * guessing from URLs or pin labels.
  */
 export function optimizeBudgetSelection(
   pins: Array<{
@@ -170,17 +187,23 @@ export function optimizeBudgetSelection(
     matches: SourcedProduct[];
     dupes: DupeProduct[];
     recommended?: SourcedProduct;
+    recommendedKind?: "match" | "dupe";
   }>,
   budgetLimitUsd?: number
 ): BudgetOptimizationResult {
   const plans = pins.map((pin) => {
-    const preferred = pin.recommended ?? chooseRecommendedForPin(pin);
+    const preferred: TaggedCandidate | undefined = pin.recommended
+      ? {
+          product: pin.recommended,
+          kind: pin.recommendedKind ?? "match",
+        }
+      : chooseRecommendedForPin(pin);
     const cheapest = cheapestCandidate(pin.matches, pin.dupes);
     return { pin, preferred, cheapest, useCheapest: false };
   });
 
   let totalUsd = plans.reduce(
-    (sum, plan) => sum + (plan.preferred?.priceUsd ?? 0),
+    (sum, plan) => sum + (plan.preferred?.product.priceUsd ?? 0),
     0
   );
 
@@ -192,7 +215,7 @@ export function optimizeBudgetSelection(
         index,
         savings:
           plan.preferred && plan.cheapest
-            ? plan.preferred.priceUsd - plan.cheapest.priceUsd
+            ? plan.preferred.product.priceUsd - plan.cheapest.product.priceUsd
             : 0,
       }))
       .filter((entry) => entry.savings > 0)
@@ -202,7 +225,8 @@ export function optimizeBudgetSelection(
       if (totalUsd <= budgetLimitUsd) break;
       const plan = plans[entry.index];
       if (!plan.cheapest || !plan.preferred || plan.useCheapest) continue;
-      const saving = plan.preferred.priceUsd - plan.cheapest.priceUsd;
+      const saving =
+        plan.preferred.product.priceUsd - plan.cheapest.product.priceUsd;
       plan.useCheapest = true;
       totalUsd -= saving;
       withinBudget = totalUsd <= budgetLimitUsd;
@@ -210,21 +234,26 @@ export function optimizeBudgetSelection(
     withinBudget = totalUsd <= budgetLimitUsd;
   }
 
-  const selections = plans.map((plan) => {
-    const chosen = plan.useCheapest ? plan.cheapest : plan.preferred ?? plan.cheapest;
-    return chosen;
-  });
+  const chosenTagged = plans.map((plan) =>
+    plan.useCheapest ? plan.cheapest : plan.preferred ?? plan.cheapest
+  );
+  const selections = chosenTagged.map((entry) => entry?.product);
+  const selectionKinds = chosenTagged.map((entry) => entry?.kind);
   const selectionsWithMeta: BudgetSelection[] = [];
   plans.forEach((plan, index) => {
-    const chosen = selections[index];
+    const chosen = chosenTagged[index];
     if (!chosen) return;
     const selection: BudgetSelection = {
+      pinIndex: index,
       item: plan.pin.item,
-      recommended: chosen,
+      recommended: chosen.product,
+      recommendedKind: chosen.kind,
       wasDowngraded: Boolean(
         plan.useCheapest &&
           plan.preferred &&
-          chosen.productUrl !== plan.preferred.productUrl
+          (chosen.product.productUrl !== plan.preferred.product.productUrl ||
+            chosen.kind !== plan.preferred.kind ||
+            chosen.product.priceUsd !== plan.preferred.product.priceUsd)
       ),
     };
     selectionsWithMeta.push(selection);
@@ -233,6 +262,7 @@ export function optimizeBudgetSelection(
   const roundTotal = Math.round(totalUsd * 100) / 100;
   const result: BudgetOptimizationResult = {
     selections,
+    selectionKinds,
     selectionsWithMeta,
     totalUsd: roundTotal,
   };
@@ -341,7 +371,10 @@ const sourceAndRankStep = createStep({
 
         const pinSourcing: PinSourcing = { item, matches, dupes };
         const recommended = chooseRecommendedForPin({ matches, dupes });
-        if (recommended) pinSourcing.recommended = recommended;
+        if (recommended) {
+          pinSourcing.recommended = recommended.product;
+          pinSourcing.recommendedKind = recommended.kind;
+        }
         return pinSourcing;
       }
     );
@@ -382,13 +415,16 @@ const budgetAndVerifyStep = createStep({
 
     const pins: PinSourcing[] = inputData.pins.map((pin, index) => {
       const chosen = optimization.selections[index];
+      const chosenKind = optimization.selectionKinds[index];
       const next: PinSourcing = {
         item: pin.item,
         matches: pin.matches,
         dupes: pin.dupes,
       };
       const recommended = chosen ?? pin.recommended;
+      const recommendedKind = chosenKind ?? pin.recommendedKind;
       if (recommended) next.recommended = recommended;
+      if (recommendedKind) next.recommendedKind = recommendedKind;
       return next;
     });
 
@@ -396,18 +432,7 @@ const budgetAndVerifyStep = createStep({
     if (inputData.verifyLive) {
       const topSelection = optimization.selectionsWithMeta[0];
       if (topSelection) {
-        const matchedPin = pins.find(
-          (p) => p.item.label === topSelection.item.label
-        );
-        const isDupe = Boolean(
-          matchedPin?.dupes.some(
-            (d) =>
-              d.productUrl.toLowerCase() ===
-                topSelection.recommended.productUrl.toLowerCase() &&
-              Math.abs(d.priceUsd - topSelection.recommended.priceUsd) < 0.01
-          )
-        );
-        const kind: "match" | "dupe" = isDupe ? "dupe" : "match";
+        const kind = topSelection.recommendedKind;
         const variantKey = productVariantKey(
           kind,
           topSelection.recommended.productUrl,

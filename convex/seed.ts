@@ -1,4 +1,4 @@
-import { mutation } from "./_generated/server";
+import { internalMutation } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 
 type Tier = "budget" | "balanced" | "designer";
@@ -410,7 +410,7 @@ const DEMO_ROOMS: SeedRoom[] = [
  * Idempotent seed for the 3 demo rooms. Existing slugs are skipped so it is
  * safe to call repeatedly.
  */
-export const seedDemoRooms = mutation({
+export const seedDemoRooms = internalMutation({
   args: {},
   handler: async (
     ctx
@@ -531,7 +531,7 @@ export const seedDemoRooms = mutation({
  * products so updated coordinates, real store URLs, and the empty room photo
  * take effect immediately).
  */
-export const resetDemoRooms = mutation({
+export const resetDemoRooms = internalMutation({
   args: {},
   handler: async (ctx): Promise<{ refreshed: string[] }> => {
     const refreshed: string[] = [];

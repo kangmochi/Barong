@@ -96,18 +96,14 @@ export function StudioWorkspace({
   }, []);
 
   const room = detail?.room ?? null;
-  const liveVotes = useRoomVotes(isLive ? room?._id : null);
   const voterKey = user?.id ?? guestKey;
+  const liveVoteSummary = useRoomVotes(isLive ? room?._id : null, voterKey);
 
-  // Hydrate realtime vote state from Convex across reloads & tabs.
+  // Hydrate realtime vote state from Convex across reloads & tabs (privacy-safe).
   useEffect(() => {
     if (!isLive) return;
-    const mine = new Set<string>();
-    for (const v of liveVotes) {
-      if (v.voterKey === voterKey) mine.add(v.productId);
-    }
-    setVotedProductIds(mine);
-  }, [isLive, liveVotes, voterKey]);
+    setVotedProductIds(new Set(liveVoteSummary.myVotedProductIds));
+  }, [isLive, liveVoteSummary]);
   const pins = useMemo(() => {
     const base = detail?.pins ?? [];
     return [...base, ...localPins].sort((a, b) => a.pinNumber - b.pinNumber);
@@ -289,11 +285,19 @@ export function StudioWorkspace({
   const handleSelectProduct = (product: ProductDoc) => {
     const pin = pins.find((p) => p.products.some((prod) => prod._id === product._id));
     if (!pin) return;
+    const previousSelection = localSelections[pin._id];
     setLocalSelections((current) => ({ ...current, [pin._id]: product._id }));
     if (!isLive) return;
     traceSourcing("select-product", () =>
       mutations.selectProductForPin({ pinId: pin._id, productId: product._id })
     ).catch((err: unknown) => {
+      // Rollback optimistic selection if mutation rejects
+      setLocalSelections((current) => {
+        const next = { ...current };
+        if (previousSelection !== undefined) next[pin._id] = previousSelection;
+        else delete next[pin._id];
+        return next;
+      });
       captureBarongError(err, { action: "select-product" });
       setNotice(err instanceof Error ? err.message : "Could not select that product.");
     });
@@ -376,7 +380,7 @@ export function StudioWorkspace({
             livePriceUsd: result.livePriceUsd,
             inStock: result.inStock,
             screenshotUrl: result.screenshotUrl,
-            checkedAt: result.status === "failed" ? undefined : Date.now(),
+            checkedAt: result.status === "failed" ? undefined : result.verifiedAt,
             errorMessage: result.error,
           },
         });

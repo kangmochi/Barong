@@ -122,7 +122,6 @@ const BALE_PINS: PinWithProducts[] = [
         originalPriceText: "$229",
         inStock: true,
         dimensions: "Ø 20 in",
-        verifiedAt: CREATED + 86400000,
       }),
       product({
         _id: "demo-prod-bale-1-dupe" as Id<"products">,

@@ -377,10 +377,36 @@ const PRODUCT_JSON_SCHEMA = {
 const PRODUCT_JSON_PROMPT =
   "Extract the furniture product listing fields. priceUsd must be the current sale price in USD as a number. Use null/omit unknown fields.";
 
+const BLOCKED_SOCIAL_HOSTS = [
+  "tiktok.com",
+  "youtube.com",
+  "youtu.be",
+  "instagram.com",
+  "facebook.com",
+  "pinterest.com",
+  "reddit.com",
+  "x.com",
+  "twitter.com",
+  "vimeo.com",
+  "linkedin.com",
+];
+
 function isBlockedCategoryPage(url: string): boolean {
   const lower = url.toLowerCase();
+  try {
+    const host = new URL(lower).hostname.replace(/^www\./, "");
+    if (
+      BLOCKED_SOCIAL_HOSTS.some(
+        (blocked) => host === blocked || host.endsWith(`.${blocked}`)
+      )
+    ) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
   return (
-    /\/(s|cat|category|categories|rooms|ideas|inspiration|blog|guides|search|b|browse|c|collections|departments|stores|market|clp|gp\/bestsellers)\b(\/|$|\?)/.test(lower) ||
+    /\/(s|cat|category|categories|rooms|ideas|inspiration|blog|guides|search|b|browse|c|collections|departments|stores|market|clp|sb2|gp\/bestsellers)\b(\/|$|\?)/.test(lower) ||
     /[?&](q|k|query|search|searchTerm)=/i.test(lower)
   );
 }

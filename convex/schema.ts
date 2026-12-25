@@ -134,13 +134,14 @@ export default defineSchema({
     createdAt: v.number(),
   }).index("by_key", ["cacheKey"]),
 
-  // 7. Per-User Rate Limits (protects Firecrawl, Mistral, & Anchor Browser credits)
+  // 7. Per-User Rate Limits (protects Firecrawl, Mistral, Storage, & Anchor Browser credits)
   rateLimits: defineTable({
     userKey: v.string(),
     action: v.union(
       v.literal("vision_scan"),
       v.literal("firecrawl_search"),
-      v.literal("anchor_verify")
+      v.literal("anchor_verify"),
+      v.literal("upload_url")
     ),
     windowStart: v.number(),
     count: v.number(),

@@ -38,14 +38,19 @@ export const externalLinkProps = {
 export function sanitizeImageUrl(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  if (trimmed.startsWith("/")) return trimmed;
+  // Local static asset only — explicitly reject protocol-relative `//host` URLs.
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
   if (/^data:image\/(png|jpe?g|webp|gif|avif);base64,/i.test(trimmed)) {
     return trimmed;
   }
   if (trimmed.toLowerCase().startsWith("https://")) {
     try {
       const url = new URL(trimmed);
-      if (url.protocol === "https:" && url.hostname.includes(".")) {
+      if (
+        url.protocol === "https:" &&
+        url.hostname.includes(".") &&
+        !/\.svg$/i.test(url.pathname)
+      ) {
         return url.toString();
       }
     } catch {

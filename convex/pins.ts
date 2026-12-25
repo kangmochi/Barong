@@ -44,10 +44,6 @@ function clampPercent(value: number): number {
   return Math.round(Math.min(98, Math.max(2, value)) * 10) / 10;
 }
 
-function isHttpUrl(url: string): boolean {
-  return url.startsWith("https://") || url.startsWith("http://");
-}
-
 export const listPinsForRoom = query({
   args: { roomId: v.id("rooms") },
   handler: async (ctx, args) => {
@@ -263,12 +259,39 @@ export const applyScanResult = internalMutation({
     const room = await ctx.db.get("rooms", args.roomId);
     if (!room) throw new Error("Room not found.");
 
-    const lastPin = await ctx.db
+    // Idempotent rescan: replace prior pins and clean up associated products,
+    // votes, and browser verifications so rescanning never duplicates pins or
+    // leaves orphaned child records.
+    const oldPins = await ctx.db
       .query("pins")
-      .withIndex("by_room_number", (q) => q.eq("roomId", args.roomId))
-      .order("desc")
-      .first();
-    let nextNumber = (lastPin?.pinNumber ?? 0) + 1;
+      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+      .take(100);
+    for (const oldPin of oldPins) {
+      await ctx.db.delete("pins", oldPin._id);
+    }
+    const oldProducts = await ctx.db
+      .query("products")
+      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+      .take(250);
+    for (const oldProduct of oldProducts) {
+      await ctx.db.delete("products", oldProduct._id);
+    }
+    const oldVotes = await ctx.db
+      .query("votes")
+      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+      .take(300);
+    for (const oldVote of oldVotes) {
+      await ctx.db.delete("votes", oldVote._id);
+    }
+    const oldVerifications = await ctx.db
+      .query("browserVerifications")
+      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+      .take(250);
+    for (const oldVerification of oldVerifications) {
+      await ctx.db.delete("browserVerifications", oldVerification._id);
+    }
+
+    let nextNumber = 1;
     const now = Date.now();
     const pinIds: Id<"pins">[] = [];
 
@@ -455,9 +478,24 @@ export const storeSourcedProducts = internalMutation({
     );
     for (const product of existing) {
       if (keptSelected && product._id === keptSelected._id) continue;
+      const orphanVotes = await ctx.db
+        .query("votes")
+        .withIndex("by_product", (q) => q.eq("productId", product._id))
+        .take(200);
+      for (const ov of orphanVotes) await ctx.db.delete("votes", ov._id);
+      const orphanVerifs = await ctx.db
+        .query("browserVerifications")
+        .withIndex("by_product", (q) => q.eq("productId", product._id))
+        .take(50);
+      for (const ov of orphanVerifs) {
+        await ctx.db.delete("browserVerifications", ov._id);
+      }
       await ctx.db.delete("products", product._id);
     }
 
+    const seenUrls = new Set<string>(
+      keptSelected ? [keptSelected.productUrl.toLowerCase()] : []
+    );
     const now = Date.now();
     const saved: Array<{
       productId: Id<"products">;
@@ -466,7 +504,10 @@ export const storeSourcedProducts = internalMutation({
     }> = [];
     for (const item of args.products) {
       if (!Number.isFinite(item.priceUsd) || item.priceUsd <= 0) continue;
-      if (!isHttpUrl(item.productUrl)) continue;
+      if (!item.productUrl.startsWith("https://")) continue;
+      const normalizedUrl = item.productUrl.slice(0, 1000).toLowerCase();
+      if (seenUrls.has(normalizedUrl)) continue;
+      seenUrls.add(normalizedUrl);
       const doc: {
         pinId: Id<"pins">;
         roomId: Id<"rooms">;

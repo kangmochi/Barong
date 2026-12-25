@@ -73,8 +73,9 @@ async function captureAnchorScreenshot(
         url: safeUrl,
         width: 1280,
         height: 900,
-        full_page: false,
-        wait: 2500,
+        capture_full_height: false,
+        scroll_all_content: false,
+        wait: 3000,
       }),
       signal: controller.signal,
     });

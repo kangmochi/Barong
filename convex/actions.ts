@@ -64,6 +64,14 @@ function normalizeQuery(query: string): string {
   return query.toLowerCase().replace(/\s+/g, " ").trim().slice(0, 140);
 }
 
+/**
+ * Mutation/action authorization:
+ * - Signed-in owned rooms (`ownerId` set): ONLY the owner or a collaborator can
+ *   trigger scans, sourcing, or verification actions, even if `isPublic: true`.
+ * - Demo rooms and guest scratch rooms (`ownerId === undefined`): allowed so
+ *   unauthenticated visitors can try interactive sourcing (protected by
+ *   server-side `rateLimits`).
+ */
 function assertRoomAccess(
   room: {
     isDemo: boolean;
@@ -73,13 +81,17 @@ function assertRoomAccess(
   },
   subject?: string
 ): void {
+  if (room.ownerId) {
+    if (!subject) {
+      throw new Error("Sign in as the room owner to run AI actions on this room.");
+    }
+    if (room.ownerId !== subject && !room.collaboratorIds.includes(subject)) {
+      throw new Error("Only the room owner or a collaborator can run AI actions on this room.");
+    }
+    return;
+  }
   if (room.isDemo || room.isPublic) return;
-  if (!subject) {
-    throw new Error("Sign in to access this private room.");
-  }
-  if (room.ownerId !== subject && !room.collaboratorIds.includes(subject)) {
-    throw new Error("Not authorized to access this room.");
-  }
+  throw new Error("Not authorized to access this room.");
 }
 
 async function enforceRateLimit(
@@ -593,6 +605,9 @@ export const verifyProductLive = action({
       const screenshotUrl =
         (await ctx.storage.getUrl(screenshotStorageId)) ?? undefined;
 
+      const hasLiveSignal =
+        live.livePriceUsd !== undefined || live.inStock !== undefined;
+
       await ctx.runMutation(
         internal.verifications.completeBrowserVerification,
         {
@@ -605,12 +620,17 @@ export const verifyProductLive = action({
           ...(screenshotUrl ? { screenshotUrl } : {}),
         }
       );
-      await ctx.runMutation(internal.pins.markProductVerified, {
-        productId: args.productId,
-        verifiedAt: live.checkedAt,
-        ...(live.inStock !== undefined ? { inStock: live.inStock } : {}),
-        ...(screenshotUrl ? { verifiedScreenshotUrl: screenshotUrl } : {}),
-      });
+
+      // Only badge the product as "Verified live" when we extracted at least
+      // one real live price or stock signal from the rendered cloud screenshot.
+      if (hasLiveSignal) {
+        await ctx.runMutation(internal.pins.markProductVerified, {
+          productId: args.productId,
+          verifiedAt: live.checkedAt,
+          ...(live.inStock !== undefined ? { inStock: live.inStock } : {}),
+          ...(screenshotUrl ? { verifiedScreenshotUrl: screenshotUrl } : {}),
+        });
+      }
 
       const response: {
         status: "completed";

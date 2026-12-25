@@ -118,6 +118,18 @@ export const createRoom = mutation({
     }
 
     let imageUrl = args.imageUrl?.trim() ?? "";
+    if (imageUrl) {
+      const isAllowedLocal =
+        /^\/images\/[a-z0-9._-]+\.(jpg|jpeg|png|webp)$/i.test(imageUrl);
+      const isAllowedHttps =
+        /^https:\/\/[^/\s]+\.[^/\s]+/i.test(imageUrl) &&
+        !/\.svg(\?|#|$)/i.test(imageUrl);
+      if (!isAllowedLocal && !isAllowedHttps) {
+        throw new Error(
+          "Room imageUrl must be a valid https:// raster URL or bundled /images/* asset."
+        );
+      }
+    }
     if (!imageUrl && args.imageStorageId) {
       imageUrl = (await ctx.storage.getUrl(args.imageStorageId)) ?? "";
     }
@@ -181,6 +193,45 @@ export const createRoom = mutation({
 export const generateUploadUrl = mutation({
   args: {},
   handler: async (ctx) => {
+    const identity = await ctx.auth.getUserIdentity();
+    const userKey = (identity?.subject ?? "guest:global").slice(0, 200);
+    const now = Date.now();
+    const limit = identity ? 40 : 20;
+    const windowMs = 60 * 60 * 1000;
+
+    const existing = await ctx.db
+      .query("rateLimits")
+      .withIndex("by_user_action", (q) =>
+        q.eq("userKey", userKey).eq("action", "upload_url")
+      )
+      .first();
+
+    if (!existing) {
+      await ctx.db.insert("rateLimits", {
+        userKey,
+        action: "upload_url",
+        windowStart: now,
+        count: 1,
+      });
+    } else if (now - existing.windowStart >= windowMs) {
+      await ctx.db.patch("rateLimits", existing._id, {
+        windowStart: now,
+        count: 1,
+      });
+    } else if (existing.count >= limit) {
+      const waitSeconds = Math.max(
+        1,
+        Math.ceil((existing.windowStart + windowMs - now) / 1000)
+      );
+      throw new Error(
+        `Upload rate limit reached. Try again in ${waitSeconds}s.`
+      );
+    } else {
+      await ctx.db.patch("rateLimits", existing._id, {
+        count: existing.count + 1,
+      });
+    }
+
     return await ctx.storage.generateUploadUrl();
   },
 });

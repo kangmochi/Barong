@@ -9,9 +9,9 @@ function canViewRoom(room: Doc<"rooms">, subject?: string): boolean {
 }
 
 /**
- * Realtime collaborative voting on a product (match or cheaper dupe).
+ * Realtime collaborative voting on a product.
  * Signed-in users vote with their WorkOS subject; guests pass a stable
- * client-generated `voterKey` stored in localStorage.
+ * per-browser `voterKey` stored in localStorage.
  */
 export const toggleVote = mutation({
   args: {
@@ -78,18 +78,48 @@ export const toggleVote = mutation({
   },
 });
 
+/**
+ * Privacy-safe realtime vote summary: returns aggregated per-product vote
+ * counts and whether the current caller voted, WITHOUT exposing other users'
+ * `voterKey` or `voterName` PII.
+ */
 export const listRoomVotes = query({
-  args: { roomId: v.id("rooms") },
-  handler: async (ctx, args) => {
+  args: {
+    roomId: v.id("rooms"),
+    voterKey: v.optional(v.string()),
+  },
+  handler: async (
+    ctx,
+    args
+  ): Promise<{
+    counts: Record<string, number>;
+    myVotedProductIds: string[];
+  }> => {
     const room = await ctx.db.get("rooms", args.roomId);
-    if (!room) return [];
+    if (!room) return { counts: {}, myVotedProductIds: [] };
     const identity = await ctx.auth.getUserIdentity();
     if (!canViewRoom(room, identity?.subject)) {
       throw new Error("Not authorized to view this room.");
     }
-    return await ctx.db
+
+    const callerKey = (identity?.subject ?? args.voterKey?.trim() ?? "").slice(
+      0,
+      160
+    );
+    const votes = await ctx.db
       .query("votes")
       .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
       .take(500);
+
+    const counts: Record<string, number> = {};
+    const mine = new Set<string>();
+    for (const vote of votes) {
+      const pid = String(vote.productId);
+      counts[pid] = (counts[pid] ?? 0) + 1;
+      if (callerKey && vote.voterKey === callerKey) {
+        mine.add(pid);
+      }
+    }
+    return { counts, myVotedProductIds: [...mine] };
   },
 });

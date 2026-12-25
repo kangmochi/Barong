@@ -21,9 +21,11 @@ export function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
 function validateFile(file: File): string | null {
-  if (!file.type.startsWith("image/")) {
-    return "Please choose an image file (JPG, PNG or WebP).";
+  if (!ALLOWED_MIME_TYPES.has(file.type.toLowerCase())) {
+    return "Please choose a JPG, PNG, or WebP photo.";
   }
   if (file.size > MAX_BYTES) {
     return "That image is larger than 10 MB. Please choose a smaller photo.";
@@ -80,7 +82,7 @@ export function UploadDropzone({
       <input
         ref={inputRef}
         type="file"
-        accept="image/*"
+        accept="image/jpeg,image/png,image/webp"
         className="hidden"
         disabled={disabled}
         onChange={(event) => void acceptFile(event.target.files?.[0])}

@@ -23,8 +23,10 @@ import {
  * Sheets treats the cell as text, not a formula. Quotes are doubled per RFC 4180.
  */
 function csvCell(value: string | number): string {
-  const text = String(value);
-  const dangerous = /^[=+\-@\t\r]/.test(text);
+  // Collapse CR/LF newlines and neutralize any leading whitespace before Excel
+  // formula triggers (=, +, -, @) to close CSV formula injection completely.
+  const text = String(value).replace(/[\r\n]+/g, " ");
+  const dangerous = /^[\s\t]*[=+\-@]/.test(text);
   const escaped = text.replace(/"/g, '""');
   return `"${dangerous ? "'" : ""}${escaped}"`;
 }

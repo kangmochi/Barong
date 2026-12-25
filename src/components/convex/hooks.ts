@@ -7,7 +7,6 @@ import {
   actionFunctions,
   pinFunctions,
   roomFunctions,
-  seedFunctions,
   voteFunctions,
   type PinWithProducts,
   type RoomDetail,
@@ -166,13 +165,18 @@ export function useRoomDetail(slug: string): RoomDetailState {
   }, [roomQuery, room, pinsQuery, productsQuery, slug, timedOut]);
 }
 
-export function useRoomVotes(roomId: Id<"rooms"> | null | undefined) {
+export function useRoomVotes(
+  roomId: Id<"rooms"> | null | undefined,
+  voterKey?: string
+) {
   const votesQuery = useQuery(
     voteFunctions.listRoomVotes,
-    isConvexConfigured && roomId ? { roomId } : "skip"
+    isConvexConfigured && roomId ? { roomId, voterKey } : "skip"
   );
   return useMemo(() => {
-    if (!votesQuery) return [];
+    if (!votesQuery) {
+      return { counts: {} as Record<string, number>, myVotedProductIds: [] as string[] };
+    }
     return votesQuery;
   }, [votesQuery]);
 }
@@ -203,7 +207,6 @@ export function useBarongMutations() {
   const updateRoomSettingsMutation = useMutation(roomFunctions.updateRoomSettings);
   const createRoomMutation = useMutation(roomFunctions.createRoom);
   const generateUploadUrlMutation = useMutation(roomFunctions.generateUploadUrl);
-  const seedDemoRoomsMutation = useMutation(seedFunctions.seedDemoRooms);
 
   return useMemo(() => {
     const guard = <A extends unknown[], R>(
@@ -235,7 +238,6 @@ export function useBarongMutations() {
       updateRoomSettings: guard("Updating room settings", updateRoomSettingsMutation),
       createRoom: guard("Creating a room", createRoomMutation),
       generateUploadUrl: guard("Generating an upload URL", generateUploadUrlMutation),
-      seedDemoRooms: guard("Seeding demo rooms", seedDemoRoomsMutation),
     };
   }, [
     scanRoomAction,
@@ -250,7 +252,6 @@ export function useBarongMutations() {
     updateRoomSettingsMutation,
     createRoomMutation,
     generateUploadUrlMutation,
-    seedDemoRoomsMutation,
   ]);
 }
 

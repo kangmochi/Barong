@@ -68,8 +68,4 @@ export const actionFunctions = {
   verifyProductLive: api.actions.verifyProductLive,
 } as const;
 
-export const seedFunctions = {
-  seedDemoRooms: api.seed.seedDemoRooms,
-} as const;
-
 export type { Id };

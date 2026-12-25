@@ -639,13 +639,15 @@ export const verifyProductLive = action({
         livePriceUsd?: number;
         inStock?: boolean;
         screenshotUrl?: string;
-        verifiedAt: number;
+        verifiedAt?: number;
       } = {
         status: "completed",
         verificationId,
         productId: args.productId,
-        verifiedAt: live.checkedAt,
       };
+      if (hasLiveSignal) {
+        response.verifiedAt = live.checkedAt;
+      }
       if (live.livePriceUsd !== undefined) {
         response.livePriceUsd = live.livePriceUsd;
       }

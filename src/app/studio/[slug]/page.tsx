@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { ConvexErrorBoundary } from "@/components/convex/ConvexErrorBoundary";
 import { getDemoRoomDetail } from "@/components/convex/demo-data";
 import { StudioWorkspace } from "@/components/studio/StudioWorkspace";
 
@@ -42,10 +43,12 @@ export default async function StudioPage({ params, searchParams }: PageProps) {
 
   return (
     <div className="min-h-screen bg-[#0f0c09]">
-      <StudioWorkspace
-        slug={slug}
-        initialPin={Number.isFinite(parsedPin) ? parsedPin : undefined}
-      />
+      <ConvexErrorBoundary scope="studio" resetKey={slug}>
+        <StudioWorkspace
+          slug={slug}
+          initialPin={Number.isFinite(parsedPin) ? parsedPin : undefined}
+        />
+      </ConvexErrorBoundary>
     </div>
   );
 }

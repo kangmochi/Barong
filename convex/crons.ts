@@ -7,7 +7,16 @@ const crons = cronJobs();
 crons.interval(
   "cleanup-expired-room-uploads",
   { hours: 1 },
-  internal.rooms.cleanupExpiredUploads
+  internal.rooms.cleanupExpiredUploads,
+  {}
+);
+
+// Daily bounded reconciliation of denormalized products.voteCount vs votes rows.
+crons.interval(
+  "reconcile-product-vote-counts",
+  { hours: 24 },
+  internal.votes.runVoteBackfillAndReconcile,
+  { maxBatches: 25, batchSize: 25, maxVotePagesPerRun: 10, dryRun: false }
 );
 
 export default crons;

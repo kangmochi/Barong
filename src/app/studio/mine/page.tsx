@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { ConvexErrorBoundary } from "@/components/convex/ConvexErrorBoundary";
 import { MyRoomsView } from "@/components/studio/MyRoomsView";
 
 export const metadata: Metadata = {
@@ -10,7 +11,9 @@ export const metadata: Metadata = {
 export default function MyRoomsPage() {
   return (
     <main className="min-h-screen bg-[#0f0c09]">
-      <MyRoomsView />
+      <ConvexErrorBoundary scope="my-rooms">
+        <MyRoomsView />
+      </ConvexErrorBoundary>
     </main>
   );
 }

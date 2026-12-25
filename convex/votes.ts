@@ -1,6 +1,12 @@
 import { v } from "convex/values";
-import { internalMutation, mutation, query } from "./_generated/server";
-import type { Doc } from "./_generated/dataModel";
+import {
+  internalAction,
+  internalMutation,
+  mutation,
+  query,
+} from "./_generated/server";
+import { internal } from "./_generated/api";
+import type { Doc, Id } from "./_generated/dataModel";
 import { isValidGuestSession } from "./guestAuth";
 
 function canViewRoom(room: Doc<"rooms">, subject?: string): boolean {
@@ -207,56 +213,300 @@ export const listRoomVotes = query({
   },
 });
 
+export interface VoteDriftEntry {
+  productId: string;
+  storedCount: number;
+  actualCount: number;
+}
+
+interface BackfillStepResult {
+  productsScanned: number;
+  productsUpdated: number;
+  votePagesRead: number;
+  drifted: VoteDriftEntry[];
+  nextCursor: string | null;
+  inProgressProductId: Id<"products"> | null;
+  inProgressVoteCursor: string | null;
+  inProgressVoteCount: number;
+  remainingProductIds: Id<"products">[];
+  productPagesDone: boolean;
+  isDone: boolean;
+}
+
 /**
- * Internal maintenance: cursor-batched backfill of `products.voteCount` from
- * existing `votes` rows (zero unbounded `.collect()` calls).
+ * Internal maintenance: bounded, resumable, cursor-batched backfill &
+ * reconciliation of `products.voteCount` against actual `votes` rows.
+ *
+ * Strictly bounds vote pages read per transaction (`maxVotePagesPerRun`,
+ * 250 votes/page) and preserves lossless continuation checkpoints
+ * (`inProgressProductId`, `inProgressVoteCursor`, `remainingProductIds`) so
+ * even a single product with >10,000 votes cannot exceed Convex transaction limits.
  */
 export const backfillProductVoteCounts = internalMutation({
   args: {
     cursor: v.optional(v.string()),
     batchSize: v.optional(v.number()),
+    maxVotePagesPerRun: v.optional(v.number()),
+    inProgressProductId: v.optional(v.id("products")),
+    inProgressVoteCursor: v.optional(v.string()),
+    inProgressVoteCount: v.optional(v.number()),
+    remainingProductIds: v.optional(v.array(v.id("products"))),
+    productPagesDone: v.optional(v.boolean()),
+    dryRun: v.optional(v.boolean()),
+  },
+  handler: async (
+    ctx,
+    args
+  ): Promise<BackfillStepResult> => {
+    const numItems = Math.min(
+      50,
+      Math.max(1, Math.floor(args.batchSize ?? 25))
+    );
+    const maxVotePages = Math.min(
+      20,
+      Math.max(1, Math.floor(args.maxVotePagesPerRun ?? 10))
+    );
+    const dryRun = Boolean(args.dryRun);
+
+    let votePagesRead = 0;
+    let productsScanned = 0;
+    let productsUpdated = 0;
+    const drifted: VoteDriftEntry[] = [];
+
+    let nextCursor: string | null = args.cursor ?? null;
+    let productPagesDone = Boolean(args.productPagesDone);
+    const queue: Id<"products">[] = [...(args.remainingProductIds ?? [])];
+
+    const reconcileSingleProduct = async (
+      productId: Id<"products">,
+      startVoteCursor: string | null,
+      startVoteCount: number
+    ): Promise<
+      | { completed: true }
+      | { completed: false; voteCursor: string; voteCount: number }
+    > => {
+      let runningCount = startVoteCount;
+      let voteCursor = startVoteCursor;
+      while (votePagesRead < maxVotePages) {
+        const votePage = await ctx.db
+          .query("votes")
+          .withIndex("by_product", (q) => q.eq("productId", productId))
+          .paginate({ cursor: voteCursor, numItems: 250 });
+        votePagesRead += 1;
+        runningCount += votePage.page.length;
+        if (votePage.isDone) {
+          const product = await ctx.db.get("products", productId);
+          productsScanned += 1;
+          if (product) {
+            const storedCount = product.voteCount ?? 0;
+            if (storedCount !== runningCount) {
+              drifted.push({
+                productId: String(productId),
+                storedCount,
+                actualCount: runningCount,
+              });
+              if (!dryRun) {
+                await ctx.db.patch("products", productId, {
+                  voteCount: runningCount,
+                });
+                productsUpdated += 1;
+              }
+            }
+          }
+          return { completed: true };
+        }
+        voteCursor = votePage.continueCursor;
+      }
+      return {
+        completed: false,
+        voteCursor: voteCursor ?? "",
+        voteCount: runningCount,
+      };
+    };
+
+    // 1. Finish any product paused mid-vote-scan from the prior batch.
+    if (args.inProgressProductId) {
+      const resumed = await reconcileSingleProduct(
+        args.inProgressProductId,
+        args.inProgressVoteCursor ?? null,
+        args.inProgressVoteCount ?? 0
+      );
+      if (!resumed.completed) {
+        return {
+          productsScanned,
+          productsUpdated,
+          votePagesRead,
+          drifted,
+          nextCursor,
+          inProgressProductId: args.inProgressProductId,
+          inProgressVoteCursor: resumed.voteCursor,
+          inProgressVoteCount: resumed.voteCount,
+          remainingProductIds: queue,
+          productPagesDone,
+          isDone: false,
+        };
+      }
+    }
+
+    // 2. If queue is empty and more product pages remain, fetch the next page.
+    if (queue.length === 0 && !productPagesDone && votePagesRead < maxVotePages) {
+      const page = await ctx.db
+        .query("products")
+        .paginate({ cursor: nextCursor, numItems });
+      for (const product of page.page) {
+        queue.push(product._id);
+      }
+      nextCursor = page.isDone ? null : page.continueCursor;
+      productPagesDone = page.isDone;
+    }
+
+    // 3. Process queued products within the vote-page budget.
+    while (queue.length > 0 && votePagesRead < maxVotePages) {
+      const productId = queue.shift()!;
+      const res = await reconcileSingleProduct(productId, null, 0);
+      if (!res.completed) {
+        return {
+          productsScanned,
+          productsUpdated,
+          votePagesRead,
+          drifted,
+          nextCursor,
+          inProgressProductId: productId,
+          inProgressVoteCursor: res.voteCursor,
+          inProgressVoteCount: res.voteCount,
+          remainingProductIds: queue,
+          productPagesDone,
+          isDone: false,
+        };
+      }
+    }
+
+    const isDone = productPagesDone && queue.length === 0;
+    return {
+      productsScanned,
+      productsUpdated,
+      votePagesRead,
+      drifted,
+      nextCursor,
+      inProgressProductId: null,
+      inProgressVoteCursor: null,
+      inProgressVoteCount: 0,
+      remainingProductIds: queue,
+      productPagesDone,
+      isDone,
+    };
+  },
+});
+
+/**
+ * Executable operator & scheduled cron runner (RC-07):
+ * Loops `backfillProductVoteCounts` across bounded batches, records drift,
+ * and logs an auditable reconciliation summary.
+ */
+export const runVoteBackfillAndReconcile = internalAction({
+  args: {
+    maxBatches: v.optional(v.number()),
+    batchSize: v.optional(v.number()),
+    maxVotePagesPerRun: v.optional(v.number()),
+    dryRun: v.optional(v.boolean()),
   },
   handler: async (
     ctx,
     args
   ): Promise<{
-    productsScanned: number;
-    productsUpdated: number;
-    nextCursor: string | null;
+    batchesExecuted: number;
+    totalProductsScanned: number;
+    totalProductsUpdated: number;
+    totalVotePagesRead: number;
+    driftedCount: number;
+    driftedSample: VoteDriftEntry[];
     isDone: boolean;
+    dryRun: boolean;
   }> => {
-    const numItems = Math.min(
+    const maxBatches = Math.min(
       100,
-      Math.max(1, Math.floor(args.batchSize ?? 50))
+      Math.max(1, Math.floor(args.maxBatches ?? 25))
     );
-    const page = await ctx.db
-      .query("products")
-      .paginate({ cursor: args.cursor ?? null, numItems });
+    const batchSize = Math.min(
+      50,
+      Math.max(1, Math.floor(args.batchSize ?? 25))
+    );
+    const maxVotePagesPerRun = Math.min(
+      20,
+      Math.max(1, Math.floor(args.maxVotePagesPerRun ?? 10))
+    );
+    const dryRun = Boolean(args.dryRun);
 
-    let productsUpdated = 0;
-    for (const product of page.page) {
-      let actualCount = 0;
-      let voteCursor: string | null = null;
-      while (true) {
-        const votePage = await ctx.db
-          .query("votes")
-          .withIndex("by_product", (q) => q.eq("productId", product._id))
-          .paginate({ cursor: voteCursor, numItems: 500 });
-        actualCount += votePage.page.length;
-        if (votePage.isDone) break;
-        voteCursor = votePage.continueCursor;
+    let cursor: string | undefined;
+    let inProgressProductId: Id<"products"> | undefined;
+    let inProgressVoteCursor: string | undefined;
+    let inProgressVoteCount = 0;
+    let remainingProductIds: Id<"products">[] = [];
+    let productPagesDone = false;
+
+    let batchesExecuted = 0;
+    let totalProductsScanned = 0;
+    let totalProductsUpdated = 0;
+    let totalVotePagesRead = 0;
+    let driftedCount = 0;
+    const driftedSample: VoteDriftEntry[] = [];
+    let isDone = false;
+
+    while (batchesExecuted < maxBatches) {
+      const step: BackfillStepResult = await ctx.runMutation(
+        internal.votes.backfillProductVoteCounts,
+        {
+          ...(cursor ? { cursor } : {}),
+          batchSize,
+          maxVotePagesPerRun,
+          ...(inProgressProductId ? { inProgressProductId } : {}),
+          ...(inProgressVoteCursor ? { inProgressVoteCursor } : {}),
+          ...(inProgressProductId ? { inProgressVoteCount } : {}),
+          ...(remainingProductIds.length > 0 ? { remainingProductIds } : {}),
+          productPagesDone,
+          dryRun,
+        }
+      );
+
+      batchesExecuted += 1;
+      totalProductsScanned += step.productsScanned;
+      totalProductsUpdated += step.productsUpdated;
+      totalVotePagesRead += step.votePagesRead;
+      driftedCount += step.drifted.length;
+      for (const entry of step.drifted) {
+        if (driftedSample.length < 20) driftedSample.push(entry);
       }
-      if ((product.voteCount ?? 0) !== actualCount) {
-        await ctx.db.patch("products", product._id, { voteCount: actualCount });
-        productsUpdated += 1;
-      }
+
+      cursor = step.nextCursor ?? undefined;
+      inProgressProductId = step.inProgressProductId ?? undefined;
+      inProgressVoteCursor = step.inProgressVoteCursor ?? undefined;
+      inProgressVoteCount = step.inProgressVoteCount;
+      remainingProductIds = step.remainingProductIds;
+      productPagesDone = step.productPagesDone;
+      isDone = step.isDone;
+      if (isDone) break;
     }
 
-    return {
-      productsScanned: page.page.length,
-      productsUpdated,
-      nextCursor: page.isDone ? null : page.continueCursor,
-      isDone: page.isDone,
+    const summary = {
+      batchesExecuted,
+      totalProductsScanned,
+      totalProductsUpdated,
+      totalVotePagesRead,
+      driftedCount,
+      driftedSample,
+      isDone,
+      dryRun,
     };
+    if (driftedCount > 0 || !isDone) {
+      console.warn("[barong] voteCount reconciliation report", summary);
+    } else {
+      console.log("[barong] voteCount reconciliation clean", {
+        batchesExecuted,
+        totalProductsScanned,
+        totalVotePagesRead,
+        dryRun,
+      });
+    }
+    return summary;
   },
 });

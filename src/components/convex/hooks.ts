@@ -43,6 +43,7 @@ export type BackendStatus =
   | "live"
   | "preview"
   | "timeout"
+  | "error"
   | "empty"
   | "not_found";
 

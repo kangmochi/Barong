@@ -34,6 +34,7 @@ import { cn } from "@/components/ui/cn";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { CanvasSkeleton, ProductCardSkeleton, Skeleton } from "@/components/ui/Skeleton";
 import { ensureServerGuestKey, getCachedGuestKey } from "@/lib/guest-key";
+import { formatFallbackSummary } from "@/lib/ai/product-persistence";
 import { captureBarongError, traceScan, traceSourcing, traceVerification } from "@/lib/sentry/trace";
 import {
   formatCurrency,
@@ -188,11 +189,14 @@ export function StudioWorkspace({
 
   if (!room && backendStatus === "timeout") {
     return (
-      <main className="mx-auto flex min-h-screen max-w-2xl flex-col items-center justify-center px-5 py-16">
+      <main
+        data-backend-status="timeout"
+        className="mx-auto flex min-h-screen max-w-2xl flex-col items-center justify-center px-5 py-16"
+      >
         <EmptyState
           tone="error"
           title="Backend timeout"
-          description="Could not reach the Convex backend in time to load this room. Your room has not been deleted — refresh to try again."
+          description="Could not reach the Convex backend in time to load this room. Your room has not been deleted. Refresh to try again."
           action={
             <button
               type="button"
@@ -209,7 +213,10 @@ export function StudioWorkspace({
 
   if (!room && backendStatus === "preview") {
     return (
-      <main className="mx-auto flex min-h-screen max-w-2xl flex-col items-center justify-center px-5 py-16">
+      <main
+        data-backend-status="preview"
+        className="mx-auto flex min-h-screen max-w-2xl flex-col items-center justify-center px-5 py-16"
+      >
         <EmptyState
           title="Preview mode"
           description="Connect the live Convex backend to open custom uploaded rooms, or explore the pre-styled demo rooms."
@@ -228,7 +235,10 @@ export function StudioWorkspace({
 
   if (notFound || !room) {
     return (
-      <main className="mx-auto flex min-h-screen max-w-2xl flex-col items-center justify-center px-5 py-16">
+      <main
+        data-backend-status="not_found"
+        className="mx-auto flex min-h-screen max-w-2xl flex-col items-center justify-center px-5 py-16"
+      >
         <EmptyState
           tone="error"
           title="Room not found"
@@ -310,10 +320,8 @@ export function StudioWorkspace({
             : res.withinBudget === false
               ? "closest affordable set found"
               : "best value picks applied";
-        const fallbackNote =
-          res.usedPriceFallbackCount > 0
-            ? ` · ${res.usedPriceFallbackCount} pin(s) used closest available price fallback`
-            : "";
+        const fallbackDetail = formatFallbackSummary(res.fallbackBreakdown);
+        const fallbackNote = fallbackDetail ? ` · ${fallbackDetail}` : "";
         setNotice(
           `Mastra workflow completed: ${totalLabel} (${budgetNote}${fallbackNote}).`
         );
@@ -612,7 +620,10 @@ export function StudioWorkspace({
     : null;
 
   return (
-    <main className="mx-auto max-w-7xl px-4 py-6 md:px-8">
+    <main
+      data-backend-status={backendStatus}
+      className="mx-auto max-w-7xl px-4 py-6 md:px-8"
+    >
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3">

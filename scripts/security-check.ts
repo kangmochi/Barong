@@ -28,11 +28,19 @@ import {
   parsePriceValue,
   storeNameFromUrl,
 } from "../src/lib/ai/firecrawl";
+import {
+  CLEANUP_MAX_RETRIES,
+  CLEANUP_RETRY_BACKOFF_MS,
+  computeCleanupFailureTransition,
+  computeLegacyCleanupPlacement,
+  type CleanupState,
+} from "../src/lib/ai/cleanup-policy";
 import { detectImageMagicMime } from "../src/lib/ai/image-magic";
 import { optimizeBudgetSelection } from "../src/lib/ai/mastra-agent";
 import { scanRoomImage } from "../src/lib/ai/mistral-vision";
 import {
   filterAndDedupeProductCandidates,
+  formatFallbackSummary,
   productVariantKey,
   resolveSelectedPersistedProductWithMeta,
 } from "../src/lib/ai/product-persistence";
@@ -198,6 +206,110 @@ async function main() {
   assert.equal(GUEST_TOKEN_RE.test("guest_1234567890abcdef"), false);
   assert.equal(GUEST_TOKEN_RE.test("gst_nothex000000000000000000000000"), false);
   assert.equal(GUEST_TOKEN_RE.test("gst_e3c265367a4255e10e7e8a440a15fd4d"), true);
+
+  // 3d. Upload cleanup queue non-blocking backoff & dead-letter policy (RC-06)
+  const t0 = 1_700_000_000_000;
+  type SimSession = {
+    id: string;
+    failsAlways: boolean;
+    retryCount: number;
+    cleanupState: CleanupState;
+    nextCleanupAt: number;
+    expiresAt: number;
+    deleted: boolean;
+  };
+  const queueRows: SimSession[] = [];
+  for (let i = 0; i < 200; i += 1) {
+    queueRows.push({
+      id: `bad_${i}`,
+      failsAlways: true,
+      retryCount: 0,
+      cleanupState: "active",
+      nextCleanupAt: t0 - 10_000 + i,
+      expiresAt: t0 - 10_000 + i,
+      deleted: false,
+    });
+  }
+  queueRows.push({
+    id: "good_201",
+    failsAlways: false,
+    retryCount: 0,
+    cleanupState: "active",
+    nextCleanupAt: t0 - 1_000,
+    expiresAt: t0 - 1_000,
+    deleted: false,
+  });
+
+  const runCleanupTick = (tickNow: number, maxActive = 200) => {
+    let processed = 0;
+    while (processed < maxActive) {
+      const due = queueRows
+        .filter(
+          (r) =>
+            !r.deleted &&
+            r.cleanupState === "active" &&
+            r.nextCleanupAt <= tickNow
+        )
+        .sort((a, b) => a.nextCleanupAt - b.nextCleanupAt)
+        .slice(0, Math.min(50, maxActive - processed));
+      if (due.length === 0) break;
+      for (const row of due) {
+        processed += 1;
+        if (row.failsAlways) {
+          const patch = computeCleanupFailureTransition(
+            row.retryCount,
+            tickNow,
+            new Error("storage.delete failed")
+          );
+          row.retryCount = patch.retryCount;
+          row.cleanupState = patch.cleanupState;
+          row.nextCleanupAt = patch.nextCleanupAt;
+        } else {
+          row.deleted = true;
+        }
+      }
+    }
+  };
+
+  // Tick 1 hits the 200 failing rows (moves all 200 to now + 50m);
+  // immediately following tick (1s later) MUST process row #201 without head-of-line blocking!
+  runCleanupTick(t0, 200);
+  const goodRow = queueRows.find((r) => r.id === "good_201")!;
+  assert.equal(goodRow.deleted, false, "Row #201 waits behind first 200-item batch");
+  runCleanupTick(t0 + 1_000, 200);
+  assert.equal(
+    goodRow.deleted,
+    true,
+    "Row #201 MUST be cleaned immediately once failing rows move into backoff"
+  );
+
+  // After 4 more backoff ticks (total 5 failures), all 200 failing rows transition to dead_letter.
+  for (let round = 1; round < CLEANUP_MAX_RETRIES; round += 1) {
+    runCleanupTick(t0 + round * (CLEANUP_RETRY_BACKOFF_MS + 1_000), 200);
+  }
+  const activeRemaining = queueRows.filter(
+    (r) => !r.deleted && r.cleanupState === "active"
+  );
+  const deadLetteredRows = queueRows.filter(
+    (r) => !r.deleted && r.cleanupState === "dead_letter"
+  );
+  assert.equal(activeRemaining.length, 0, "No persistently failing rows remain in active queue");
+  assert.equal(deadLetteredRows.length, 200, "All 200 persistently failing rows moved to dead_letter");
+
+  // Legacy placement helper routes >=5 retries straight to dead_letter.
+  assert.equal(
+    computeLegacyCleanupPlacement({ retryCount: 5, expiresAt: t0 - 1000 }, t0).cleanupState,
+    "dead_letter"
+  );
+  const legacyActive = computeLegacyCleanupPlacement(
+    { retryCount: 2, lastCleanupAttemptAt: t0 - 1000, expiresAt: t0 - 5000 },
+    t0
+  );
+  assert.equal(legacyActive.cleanupState, "active");
+  assert.equal(
+    legacyActive.nextCleanupAt,
+    t0 - 1000 + CLEANUP_RETRY_BACKOFF_MS
+  );
 
   // 4. Dot-boundary store naming
   assert.equal(storeNameFromUrl("https://www.ikea.com/us/en/p/foo-123/"), "IKEA");
@@ -443,6 +555,86 @@ async function main() {
   });
   assert.equal(missingUrlRes.usedPriceFallback, true);
   assert.equal(missingUrlRes.fallbackReason, "url_not_found");
+
+  // Kind mismatch on existing URL -> explicit kind_mismatch fallback (RC-02)
+  const matchOnlySaved = [
+    { productId: "id_only_match", productUrl: SHARED_URL, kind: "match" as const, priceUsd: 100 },
+  ];
+  const kindMismatchRes = resolveSelectedPersistedProductWithMeta(matchOnlySaved, {
+    recommended: { kind: "dupe", productUrl: SHARED_URL, priceUsd: 100 },
+  });
+  assert.equal(kindMismatchRes.usedPriceFallback, true);
+  assert.equal(kindMismatchRes.fallbackReason, "kind_mismatch");
+
+  // Truthful per-reason UI fallback summary (never mislabels url_not_found as price fallback, never says "dupe")
+  const urlOnlyCopy = formatFallbackSummary({
+    priceMismatch: 0,
+    kindMismatch: 0,
+    urlNotFound: 2,
+  });
+  assert.ok(urlOnlyCopy && /unavailable/i.test(urlOnlyCopy));
+  assert.ok(!/price/i.test(urlOnlyCopy));
+  assert.ok(!/dupe/i.test(urlOnlyCopy));
+  const combinedCopy = formatFallbackSummary({
+    priceMismatch: 1,
+    kindMismatch: 1,
+    urlNotFound: 1,
+  });
+  assert.ok(
+    combinedCopy &&
+      /closest available price/i.test(combinedCopy) &&
+      /match\/alternative kind/i.test(combinedCopy) &&
+      /unavailable/i.test(combinedCopy) &&
+      !/dupe/i.test(combinedCopy)
+  );
+  assert.equal(
+    formatFallbackSummary({ priceMismatch: 0, kindMismatch: 0, urlNotFound: 0 }),
+    null
+  );
+
+  // Untagged `recommended` without `recommendedKind` never silently guesses `"match"` (RC-03)
+  const untaggedDupeOpt = optimizeBudgetSelection([
+    {
+      item: {
+        label: "Rattan Chair",
+        category: "chair",
+        xPercent: 40,
+        yPercent: 60,
+        searchQuery: "rattan chair",
+      },
+      matches: [
+        {
+          title: "Designer Chair",
+          storeName: "IKEA",
+          productUrl: "https://www.ikea.com/us/en/p/chair-designer-300/",
+          priceUsd: 300,
+          tier: "designer",
+        },
+      ],
+      dupes: [
+        {
+          title: "Budget Chair",
+          storeName: "IKEA",
+          productUrl: "https://www.ikea.com/us/en/p/chair-budget-90/",
+          priceUsd: 90,
+          tier: "budget",
+          savingsPercent: 70,
+        },
+      ],
+      recommended: {
+        title: "Budget Chair",
+        storeName: "IKEA",
+        productUrl: "https://www.ikea.com/us/en/p/chair-budget-90/",
+        priceUsd: 90,
+        tier: "budget",
+      },
+    },
+  ]);
+  assert.equal(
+    untaggedDupeOpt.selectionKinds[0],
+    "dupe",
+    "Untagged recommendation uniquely present in dupes must resolve to kind='dupe', not default 'match'"
+  );
 
   // Same URL AND identical price ($80) for BOTH match and dupe (RC-03 kind-aware disambiguation)
   const SAME_PRICE_URL = "https://www.ikea.com/us/en/p/same-price-lamp-80/";

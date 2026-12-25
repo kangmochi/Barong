@@ -534,7 +534,7 @@ export const storeSourcedProducts = internalMutation({
     recommendedProductUrl: v.optional(v.string()),
     recommendedProductKey: v.optional(
       v.object({
-        kind: v.optional(v.union(v.literal("match"), v.literal("dupe"))),
+        kind: v.union(v.literal("match"), v.literal("dupe")),
         productUrl: v.string(),
         priceUsd: v.number(),
       })

@@ -165,11 +165,17 @@ export default defineSchema({
     roomId: v.optional(v.id("rooms")),
     retryCount: v.optional(v.number()),
     lastCleanupAttemptAt: v.optional(v.number()),
+    cleanupState: v.optional(
+      v.union(v.literal("active"), v.literal("dead_letter"))
+    ),
+    nextCleanupAt: v.optional(v.number()),
+    lastCleanupError: v.optional(v.string()),
     expiresAt: v.number(),
     createdAt: v.number(),
   })
     .index("by_storage", ["storageId"])
-    .index("by_expires", ["expiresAt"]),
+    .index("by_expires", ["expiresAt"])
+    .index("by_cleanup_queue", ["cleanupState", "nextCleanupAt"]),
 
   // 9. Server-minted Guest Sessions (IP-throttled via POST /guest-session)
   guestSessions: defineTable({

@@ -8,6 +8,10 @@ import {
 } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import { isValidGuestSession } from "./guestAuth";
+import {
+  computeCleanupFailureTransition,
+  computeLegacyCleanupPlacement,
+} from "../src/lib/ai/cleanup-policy";
 
 const SUPPORTED_CURRENCIES = [
   "USD",
@@ -496,6 +500,9 @@ export const recordOrphanCleanupFallback = internalMutation({
       consumed: false,
       retryCount: 1,
       lastCleanupAttemptAt: now,
+      cleanupState: "active",
+      nextCleanupAt: now,
+      lastCleanupError: "Compensating storage.delete failed during /upload-room",
       createdAt: now,
       expiresAt: now - 1000,
     });
@@ -514,6 +521,7 @@ export const recordServerUpload = internalMutation({
   },
   handler: async (ctx, args): Promise<Id<"uploadSessions">> => {
     const now = Date.now();
+    const expiresAt = now + 15 * 60 * 1000;
     return await ctx.db.insert("uploadSessions", {
       storageId: args.storageId,
       ...(args.ownerSubject ? { ownerSubject: args.ownerSubject } : {}),
@@ -521,55 +529,83 @@ export const recordServerUpload = internalMutation({
         ? { guestOwnerKey: args.guestOwnerKey.slice(0, 160) }
         : {}),
       consumed: false,
+      cleanupState: "active",
+      nextCleanupAt: expiresAt,
       createdAt: now,
-      expiresAt: now + 15 * 60 * 1000,
+      expiresAt,
     });
   },
 });
 
 /**
- * Internal cron: clean up expired, unconsumed uploadSessions using backoff so
- * persistent storage.delete failures never head-of-line block other rows, plus
- * expired guestSessions.
+ * Internal cron: clean up expired, unconsumed uploadSessions using the
+ * `by_cleanup_queue` index (`cleanupState === "active" && nextCleanupAt <= now`).
+ *
+ * Guarantees zero head-of-line blocking:
+ * - Failed rows either advance `nextCleanupAt = now + 50m` (leaving the due
+ *   range immediately) or move to `cleanupState: "dead_letter"` after 5
+ *   retries (leaving the `"active"` partition permanently with an error log).
+ * - Legacy rows lacking `cleanupState` are migrated out of the `undefined`
+ *   partition in bounded batches first.
  */
 export const cleanupExpiredUploads = internalMutation({
-  args: {},
+  args: {
+    maxActivePerTick: v.optional(v.number()),
+  },
   handler: async (
-    ctx
+    ctx,
+    args
   ): Promise<{
+    migratedLegacy: number;
     cleanedUploads: number;
     failedDeletes: number;
     deadLettered: number;
     cleanedGuests: number;
+    hasMoreDue: boolean;
   }> => {
     const now = Date.now();
-    const RETRY_BACKOFF_MS = 50 * 60 * 1000;
-    const MAX_RETRIES = 5;
+    const maxActive = Math.min(
+      200,
+      Math.max(1, Math.floor(args.maxActivePerTick ?? 200))
+    );
+    let migratedLegacy = 0;
     let cleanedUploads = 0;
     let failedDeletes = 0;
     let deadLettered = 0;
-    let cursor: string | null = null;
 
-    // Scan up to 200 expired upload sessions per tick via cursor pagination
-    // so backed-off rows never block newer expired rows behind them.
-    let inspected = 0;
-    while (inspected < 200) {
-      const page = await ctx.db
+    // 1. Migrate legacy rows lacking `cleanupState` into active/dead_letter.
+    const legacyRows = await ctx.db
+      .query("uploadSessions")
+      .withIndex("by_cleanup_queue", (q) => q.eq("cleanupState", undefined))
+      .take(100);
+    for (const legacy of legacyRows) {
+      const placement = computeLegacyCleanupPlacement(legacy, now);
+      await ctx.db.patch("uploadSessions", legacy._id, placement);
+      migratedLegacy += 1;
+    }
+
+    // 2. Drain strictly due active rows (`cleanupState === "active"` and
+    // `nextCleanupAt <= now`). Every processed row leaves this range on the
+    // spot (deleted, backed off to `now + 50m`, or moved to `dead_letter`).
+    let processed = 0;
+    let hasMoreDue = false;
+    while (processed < maxActive) {
+      const remaining = Math.min(50, maxActive - processed);
+      const dueBatch = await ctx.db
         .query("uploadSessions")
-        .withIndex("by_expires", (q) => q.lt("expiresAt", now))
-        .paginate({ cursor, numItems: 50 });
+        .withIndex("by_cleanup_queue", (q) =>
+          q.eq("cleanupState", "active").lte("nextCleanupAt", now)
+        )
+        .take(remaining);
+      if (dueBatch.length === 0) break;
 
-      for (const session of page.page) {
-        inspected += 1;
-        const retries = session.retryCount ?? 0;
-        if (retries >= MAX_RETRIES) {
-          deadLettered += 1;
-          continue;
-        }
-        if (
-          session.lastCleanupAttemptAt &&
-          now - session.lastCleanupAttemptAt < RETRY_BACKOFF_MS
-        ) {
+      for (const session of dueBatch) {
+        processed += 1;
+        // Defensive guard: never delete an unexpired session even if nextCleanupAt drifted.
+        if (session.expiresAt > now) {
+          await ctx.db.patch("uploadSessions", session._id, {
+            nextCleanupAt: session.expiresAt,
+          });
           continue;
         }
 
@@ -584,13 +620,28 @@ export const cleanupExpiredUploads = internalMutation({
           if (!attachedRoom) {
             try {
               await ctx.storage.delete(session.storageId);
-            } catch {
+            } catch (err) {
               storageCleared = false;
-              failedDeletes += 1;
-              await ctx.db.patch("uploadSessions", session._id, {
-                retryCount: retries + 1,
-                lastCleanupAttemptAt: now,
-              });
+              const patch = computeCleanupFailureTransition(
+                session.retryCount,
+                now,
+                err
+              );
+              await ctx.db.patch("uploadSessions", session._id, patch);
+              if (patch.cleanupState === "dead_letter") {
+                deadLettered += 1;
+                console.error(
+                  "[barong] uploadSessions cleanup moved to dead_letter",
+                  {
+                    sessionId: String(session._id),
+                    storageId: String(session.storageId),
+                    retryCount: patch.retryCount,
+                    error: patch.lastCleanupError,
+                  }
+                );
+              } else {
+                failedDeletes += 1;
+              }
             }
           }
         }
@@ -599,17 +650,25 @@ export const cleanupExpiredUploads = internalMutation({
           cleanedUploads += 1;
         }
       }
-
-      if (page.isDone) break;
-      cursor = page.continueCursor;
     }
 
+    if (processed >= maxActive) {
+      const peek = await ctx.db
+        .query("uploadSessions")
+        .withIndex("by_cleanup_queue", (q) =>
+          q.eq("cleanupState", "active").lte("nextCleanupAt", now)
+        )
+        .first();
+      hasMoreDue = peek !== null;
+    }
+
+    // 3. Clean expired guestSessions in bounded batches (max 500 per tick).
     let cleanedGuests = 0;
-    while (true) {
+    while (cleanedGuests < 500) {
       const expiredGuests = await ctx.db
         .query("guestSessions")
         .withIndex("by_expires", (q) => q.lt("expiresAt", now))
-        .take(200);
+        .take(100);
       if (expiredGuests.length === 0) break;
       for (const gs of expiredGuests) {
         await ctx.db.delete("guestSessions", gs._id);
@@ -617,7 +676,73 @@ export const cleanupExpiredUploads = internalMutation({
       }
     }
 
-    return { cleanedUploads, failedDeletes, deadLettered, cleanedGuests };
+    if (failedDeletes > 0 || deadLettered > 0 || hasMoreDue) {
+      console.warn("[barong] cleanupExpiredUploads summary", {
+        migratedLegacy,
+        cleanedUploads,
+        failedDeletes,
+        deadLettered,
+        cleanedGuests,
+        hasMoreDue,
+      });
+    }
+
+    return {
+      migratedLegacy,
+      cleanedUploads,
+      failedDeletes,
+      deadLettered,
+      cleanedGuests,
+      hasMoreDue,
+    };
+  },
+});
+
+/**
+ * Operator reconciliation: inspect dead-lettered upload cleanup rows.
+ */
+export const listDeadLetterUploads = internalQuery({
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    const limit = Math.min(100, Math.max(1, Math.floor(args.limit ?? 50)));
+    const rows = await ctx.db
+      .query("uploadSessions")
+      .withIndex("by_cleanup_queue", (q) => q.eq("cleanupState", "dead_letter"))
+      .take(limit);
+    return rows.map((row) => ({
+      sessionId: row._id,
+      storageId: row.storageId ?? null,
+      retryCount: row.retryCount ?? 0,
+      lastCleanupAttemptAt: row.lastCleanupAttemptAt ?? null,
+      lastCleanupError: row.lastCleanupError ?? null,
+      expiresAt: row.expiresAt,
+    }));
+  },
+});
+
+/**
+ * Operator reconciliation: requeue dead-lettered upload rows back into the
+ * active cleanup queue after resolving underlying storage issues.
+ */
+export const requeueDeadLetterUploads = internalMutation({
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, args): Promise<{ requeued: number }> => {
+    const now = Date.now();
+    const limit = Math.min(100, Math.max(1, Math.floor(args.limit ?? 50)));
+    const rows = await ctx.db
+      .query("uploadSessions")
+      .withIndex("by_cleanup_queue", (q) => q.eq("cleanupState", "dead_letter"))
+      .take(limit);
+    let requeued = 0;
+    for (const row of rows) {
+      await ctx.db.patch("uploadSessions", row._id, {
+        cleanupState: "active",
+        nextCleanupAt: now,
+        retryCount: 0,
+      });
+      requeued += 1;
+    }
+    return { requeued };
   },
 });
 

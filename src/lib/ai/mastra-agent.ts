@@ -175,6 +175,40 @@ export interface BudgetOptimizationResult {
   withinBudget?: boolean;
 }
 
+function resolveExplicitPreferred(pin: {
+  matches: SourcedProduct[];
+  dupes: DupeProduct[];
+  recommended?: SourcedProduct;
+  recommendedKind?: "match" | "dupe";
+}): TaggedCandidate | undefined {
+  if (pin.recommended && pin.recommendedKind) {
+    return { product: pin.recommended, kind: pin.recommendedKind };
+  }
+  if (pin.recommended) {
+    // Never guess `"match"` silently: only infer kind when the recommended
+    // `(url, priceUsd)` exists unambiguously in exactly one list.
+    const recUrl = pin.recommended.productUrl.trim().toLowerCase();
+    const recPrice = Math.round(pin.recommended.priceUsd * 100) / 100;
+    const inMatches = pin.matches.some(
+      (m) =>
+        m.productUrl.trim().toLowerCase() === recUrl &&
+        Math.abs(m.priceUsd - recPrice) < 0.01
+    );
+    const inDupes = pin.dupes.some(
+      (d) =>
+        d.productUrl.trim().toLowerCase() === recUrl &&
+        Math.abs(d.priceUsd - recPrice) < 0.01
+    );
+    if (inMatches && !inDupes) {
+      return { product: pin.recommended, kind: "match" };
+    }
+    if (inDupes && !inMatches) {
+      return { product: pin.recommended, kind: "dupe" };
+    }
+  }
+  return chooseRecommendedForPin(pin);
+}
+
 /**
  * Greedy budget optimization: start from each pin's preferred product, then
  * downgrade the pins with the largest savings to the cheapest option until the
@@ -192,12 +226,7 @@ export function optimizeBudgetSelection(
   budgetLimitUsd?: number
 ): BudgetOptimizationResult {
   const plans = pins.map((pin) => {
-    const preferred: TaggedCandidate | undefined = pin.recommended
-      ? {
-          product: pin.recommended,
-          kind: pin.recommendedKind ?? "match",
-        }
-      : chooseRecommendedForPin(pin);
+    const preferred = resolveExplicitPreferred(pin);
     const cheapest = cheapestCandidate(pin.matches, pin.dupes);
     return { pin, preferred, cheapest, useCheapest: false };
   });
@@ -421,10 +450,13 @@ const budgetAndVerifyStep = createStep({
         matches: pin.matches,
         dupes: pin.dupes,
       };
-      const recommended = chosen ?? pin.recommended;
-      const recommendedKind = chosenKind ?? pin.recommendedKind;
-      if (recommended) next.recommended = recommended;
-      if (recommendedKind) next.recommendedKind = recommendedKind;
+      if (chosen && chosenKind) {
+        next.recommended = chosen;
+        next.recommendedKind = chosenKind;
+      } else if (pin.recommended && pin.recommendedKind) {
+        next.recommended = pin.recommended;
+        next.recommendedKind = pin.recommendedKind;
+      }
       return next;
     });
 

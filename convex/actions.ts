@@ -18,7 +18,11 @@ import {
   runBarongSourcingWorkflow,
   type SourcingWorkflowOutput,
 } from "../src/lib/ai/mastra-agent";
-import { productVariantKey } from "../src/lib/ai/product-persistence";
+import {
+  productVariantKey,
+  type FallbackBreakdown,
+  type FallbackReason,
+} from "../src/lib/ai/product-persistence";
 
 const RATE_LIMITS = {
   vision_scan: { limit: 30, windowMs: 60 * 60 * 1000 },
@@ -924,6 +928,7 @@ export const runMastraSourcing = action({
     withinBudget?: boolean;
     verifiedCount: number;
     usedPriceFallbackCount: number;
+    fallbackBreakdown: FallbackBreakdown;
   }> => {
     const room = await ctx.runQuery(internal.rooms.getRoomForScan, {
       roomId: args.roomId,
@@ -1079,6 +1084,11 @@ export const runMastraSourcing = action({
       const savedByVariantKey = new Map<string, Id<"products">>();
       let persistedTotalUsd = 0;
       let usedPriceFallbackCount = 0;
+      const fallbackBreakdown: FallbackBreakdown = {
+        priceMismatch: 0,
+        kindMismatch: 0,
+        urlNotFound: 0,
+      };
       for (let index = 0; index < output.pins.length; index += 1) {
         const pinId = pinIds[index];
         const pin = output.pins[index];
@@ -1099,7 +1109,7 @@ export const runMastraSourcing = action({
           selectedProductId: Id<"products"> | null;
           selectedPriceUsd: number;
           usedPriceFallback: boolean;
-          fallbackReason?: "price_mismatch" | "url_not_found";
+          fallbackReason?: FallbackReason;
           saved: Array<{
             productId: Id<"products">;
             productUrl: string;
@@ -1110,11 +1120,11 @@ export const runMastraSourcing = action({
           pinId,
           roomId: args.roomId,
           replaceAll: true,
-          ...(pin.recommended
+          ...(pin.recommended && pin.recommendedKind
             ? {
                 recommendedProductUrl: pin.recommended.productUrl,
                 recommendedProductKey: {
-                  ...(pin.recommendedKind ? { kind: pin.recommendedKind } : {}),
+                  kind: pin.recommendedKind,
                   productUrl: pin.recommended.productUrl,
                   priceUsd: pin.recommended.priceUsd,
                 },
@@ -1125,6 +1135,13 @@ export const runMastraSourcing = action({
         persistedTotalUsd += stored.selectedPriceUsd;
         if (stored.usedPriceFallback) {
           usedPriceFallbackCount += 1;
+        }
+        if (stored.fallbackReason === "price_mismatch") {
+          fallbackBreakdown.priceMismatch += 1;
+        } else if (stored.fallbackReason === "kind_mismatch") {
+          fallbackBreakdown.kindMismatch += 1;
+        } else if (stored.fallbackReason === "url_not_found") {
+          fallbackBreakdown.urlNotFound += 1;
         }
         for (const entry of stored.saved) {
           savedByVariantKey.set(
@@ -1206,6 +1223,7 @@ export const runMastraSourcing = action({
         withinBudget?: boolean;
         verifiedCount: number;
         usedPriceFallbackCount: number;
+        fallbackBreakdown: FallbackBreakdown;
       } = {
         roomId: args.roomId,
         roomStyleSummary: output.roomStyleSummary,
@@ -1214,6 +1232,7 @@ export const runMastraSourcing = action({
         totalUsd: roundedTotalUsd,
         verifiedCount,
         usedPriceFallbackCount,
+        fallbackBreakdown,
       };
       if (args.budgetLimitUsd !== undefined) {
         summary.withinBudget = roundedTotalUsd <= args.budgetLimitUsd;

@@ -27,12 +27,44 @@ export interface RecommendedProductKey {
   priceUsd?: number;
 }
 
-export type FallbackReason = "price_mismatch" | "url_not_found";
+export type FallbackReason =
+  | "price_mismatch"
+  | "kind_mismatch"
+  | "url_not_found";
+
+export interface FallbackBreakdown {
+  priceMismatch: number;
+  kindMismatch: number;
+  urlNotFound: number;
+}
 
 export interface SelectionResolution<T extends PersistedProductRef> {
   selected: T | null;
   usedPriceFallback: boolean;
   fallbackReason?: FallbackReason;
+}
+
+export function formatFallbackSummary(
+  breakdown?: FallbackBreakdown
+): string | null {
+  if (!breakdown) return null;
+  const parts: string[] = [];
+  if (breakdown.priceMismatch > 0) {
+    parts.push(
+      `${breakdown.priceMismatch} pin(s) used closest available price`
+    );
+  }
+  if (breakdown.kindMismatch > 0) {
+    parts.push(
+      `${breakdown.kindMismatch} pin(s) fell back across match/alternative kind`
+    );
+  }
+  if (breakdown.urlNotFound > 0) {
+    parts.push(
+      `${breakdown.urlNotFound} pin(s) fell back because the recommended listing was unavailable`
+    );
+  }
+  return parts.length > 0 ? parts.join("; ") : null;
 }
 
 export function productVariantKey(
@@ -67,11 +99,12 @@ export function filterAndDedupeProductCandidates<
 
 /**
  * Kind-aware resolution of the persisted selected product with explicit
- * fallback metadata:
+ * per-reason fallback metadata:
  * 1. Exact `(kind, productUrl, priceUsd)` match against recommendation -> `usedPriceFallback: false`.
- * 2. Matching URL (preferring matching `kind`) with missing exact price -> cheapest entry + `usedPriceFallback: true, fallbackReason: "price_mismatch"`.
- * 3. Recommendation URL not found in persisted set -> keptSelected / first match / first saved + `usedPriceFallback: true, fallbackReason: "url_not_found"`.
- * 4. No recommendation supplied -> keptSelected / first match / first saved + `usedPriceFallback: false`.
+ * 2. Matching URL but requested `kind` absent -> `usedPriceFallback: true, fallbackReason: "kind_mismatch"`.
+ * 3. Matching URL & kind with missing exact price -> cheapest entry + `usedPriceFallback: true, fallbackReason: "price_mismatch"`.
+ * 4. Recommendation URL not found in persisted set -> keptSelected / first match / first saved + `usedPriceFallback: true, fallbackReason: "url_not_found"`.
+ * 5. No recommendation supplied -> keptSelected / first match / first saved + `usedPriceFallback: false`.
  */
 export function resolveSelectedPersistedProductWithMeta<
   T extends PersistedProductRef,
@@ -110,7 +143,7 @@ export function resolveSelectedPersistedProductWithMeta<
           return {
             selected: exact,
             usedPriceFallback: kindMismatched,
-            ...(kindMismatched ? { fallbackReason: "price_mismatch" } : {}),
+            ...(kindMismatched ? { fallbackReason: "kind_mismatch" } : {}),
           };
         }
         const cheapest = pool.reduce((best, entry) =>
@@ -119,7 +152,7 @@ export function resolveSelectedPersistedProductWithMeta<
         return {
           selected: cheapest,
           usedPriceFallback: true,
-          fallbackReason: "price_mismatch",
+          fallbackReason: kindMismatched ? "kind_mismatch" : "price_mismatch",
         };
       }
 
@@ -129,7 +162,7 @@ export function resolveSelectedPersistedProductWithMeta<
       return {
         selected: cheapest,
         usedPriceFallback: kindMismatched,
-        ...(kindMismatched ? { fallbackReason: "price_mismatch" } : {}),
+        ...(kindMismatched ? { fallbackReason: "kind_mismatch" } : {}),
       };
     }
 

@@ -22,7 +22,7 @@ export interface PersistedProductRef {
 }
 
 export interface RecommendedProductKey {
-  kind?: ProductKind;
+  kind: ProductKind;
   productUrl: string;
   priceUsd?: number;
 }

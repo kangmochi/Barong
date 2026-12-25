@@ -11,12 +11,18 @@ crons.interval(
   {}
 );
 
-// Daily bounded reconciliation of denormalized products.voteCount vs votes rows.
+// Daily durable-checkpoint reconciliation of denormalized products.voteCount vs votes rows.
 crons.interval(
   "reconcile-product-vote-counts",
   { hours: 24 },
   internal.votes.runVoteBackfillAndReconcile,
-  { maxBatches: 25, batchSize: 25, maxVotePagesPerRun: 10, dryRun: false }
+  {
+    maxBatches: 25,
+    batchSize: 25,
+    maxVotePagesPerRun: 10,
+    dryRun: false,
+    scheduleContinuation: true,
+  }
 );
 
 export default crons;

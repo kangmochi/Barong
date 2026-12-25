@@ -1122,7 +1122,6 @@ export const runMastraSourcing = action({
           replaceAll: true,
           ...(pin.recommended && pin.recommendedKind
             ? {
-                recommendedProductUrl: pin.recommended.productUrl,
                 recommendedProductKey: {
                   kind: pin.recommendedKind,
                   productUrl: pin.recommended.productUrl,

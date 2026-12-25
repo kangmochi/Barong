@@ -9,6 +9,8 @@
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
     "convex:dev": "convex dev",
+    "test:security": "tsx scripts/security-check.ts",
+    "test:integration": "tsx scripts/integration-check.ts",
     "smoke-test": "tsx scripts/smoke-test.ts"
   },
   "dependencies": {

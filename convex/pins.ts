@@ -531,7 +531,6 @@ export const storeSourcedProducts = internalMutation({
     pinId: v.id("pins"),
     roomId: v.id("rooms"),
     replaceAll: v.optional(v.boolean()),
-    recommendedProductUrl: v.optional(v.string()),
     recommendedProductKey: v.optional(
       v.object({
         kind: v.union(v.literal("match"), v.literal("dupe")),
@@ -706,13 +705,8 @@ export const storeSourcedProducts = internalMutation({
     }
 
     const productIds = saved.map((entry) => entry.productId);
-    const recommended =
-      args.recommendedProductKey ??
-      (args.recommendedProductUrl
-        ? { productUrl: args.recommendedProductUrl }
-        : undefined);
     const resolution = resolveSelectedPersistedProductWithMeta(saved, {
-      recommended,
+      recommended: args.recommendedProductKey,
       keptSelectedId: keepId,
     });
     const selectedEntry = resolution.selected;

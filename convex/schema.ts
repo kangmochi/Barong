@@ -186,4 +186,25 @@ export default defineSchema({
   })
     .index("by_token", ["token"])
     .index("by_expires", ["expiresAt"]),
+
+  // 10. Durable Resumable Maintenance Checkpoints & Leases (RC-07 voteCount reconciliation)
+  reconciliationCheckpoints: defineTable({
+    jobKey: v.string(),
+    runId: v.string(),
+    status: v.union(v.literal("in_progress"), v.literal("completed")),
+    cursor: v.optional(v.string()),
+    inProgressProductId: v.optional(v.id("products")),
+    inProgressVoteCursor: v.optional(v.string()),
+    inProgressVoteCount: v.optional(v.number()),
+    remainingProductIds: v.optional(v.array(v.id("products"))),
+    productPagesDone: v.boolean(),
+    productsScannedInRun: v.number(),
+    productsUpdatedInRun: v.number(),
+    driftedCountInRun: v.number(),
+    leaseOwner: v.optional(v.string()),
+    leaseExpiresAt: v.optional(v.number()),
+    startedAt: v.number(),
+    updatedAt: v.number(),
+    completedAt: v.optional(v.number()),
+  }).index("by_job_key", ["jobKey"]),
 });

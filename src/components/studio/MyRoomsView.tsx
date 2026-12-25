@@ -17,6 +17,7 @@ import { AuthControls } from "@/components/auth/AuthControls";
 import type { RoomDoc } from "@/components/convex/functions";
 import { useMyRooms } from "@/components/convex/hooks";
 import { sanitizeImageUrl } from "@/components/product/url";
+import { mergeOwnedRoomPages } from "@/components/studio/my-rooms-cache";
 import { BatikBackdrop } from "@/components/ui/BatikPattern";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { Skeleton } from "@/components/ui/Skeleton";
@@ -40,7 +41,7 @@ type AuthUserSummary = {
  * `user.id` internally so direct Account A -> Account B identity transitions
  * NEVER render stale cached pages from Account A for even a single frame.
  */
-function OwnedRoomsList({ user }: { user: AuthUserSummary }) {
+export function OwnedRoomsList({ user }: { user: AuthUserSummary }) {
   const ownerId = user.id;
   const [activeCursor, setActiveCursor] = useState<string | null>(null);
   const [pagesByOwner, setPagesByOwner] = useState<
@@ -88,39 +89,26 @@ function OwnedRoomsList({ user }: { user: AuthUserSummary }) {
 
   const activeKey = activeCursor ?? "__first__";
 
-  const rooms = useMemo(() => {
-    const pages = pagesByOwner[ownerId] ?? {};
-    const order = cursorOrderByOwner[ownerId] ?? ["__first__"];
-    const effectiveOrder = order.includes(activeKey)
-      ? order
-      : [...order, activeKey];
-    const byId = new Map<string, RoomDoc>();
-    for (const key of effectiveOrder) {
-      const page =
-        key === activeKey &&
-        !isLoading &&
-        (backendStatus === "live" || backendStatus === "empty")
-          ? currentPageRooms
-          : (pages[key] ?? []);
-      for (const room of page) {
-        if (room.ownerId && room.ownerId !== ownerId) continue;
-        byId.set(room._id, room);
-      }
-    }
-    // Stable newest-first ordering even if new rooms shift cursor boundaries.
-    return [...byId.values()].sort(
-      (a, b) =>
-        b.createdAt - a.createdAt || b._creationTime - a._creationTime
-    );
-  }, [
-    ownerId,
-    activeKey,
-    currentPageRooms,
-    isLoading,
-    backendStatus,
-    cursorOrderByOwner,
-    pagesByOwner,
-  ]);
+  const rooms = useMemo(
+    () =>
+      mergeOwnedRoomPages(
+        ownerId,
+        pagesByOwner,
+        cursorOrderByOwner,
+        activeKey,
+        currentPageRooms,
+        !isLoading && (backendStatus === "live" || backendStatus === "empty")
+      ),
+    [
+      ownerId,
+      activeKey,
+      currentPageRooms,
+      isLoading,
+      backendStatus,
+      cursorOrderByOwner,
+      pagesByOwner,
+    ]
+  );
 
   const initialLoading =
     isLoading && activeCursor === null && rooms.length === 0;

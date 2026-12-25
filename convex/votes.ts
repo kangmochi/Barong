@@ -2,12 +2,16 @@ import { v } from "convex/values";
 import {
   internalAction,
   internalMutation,
+  internalQuery,
   mutation,
   query,
 } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { isValidGuestSession } from "./guestAuth";
+
+export const DEFAULT_VOTE_RECONCILE_JOB_KEY = "vote_count_reconcile:live";
+const DEFAULT_LEASE_DURATION_MS = 15 * 60 * 1000;
 
 function canViewRoom(room: Doc<"rooms">, subject?: string): boolean {
   if (room.isDemo || room.isPublic) return true;
@@ -153,9 +157,21 @@ export const listRoomVotes = query({
     counts: Record<string, number>;
     myVotedProductIds: string[];
     truncated: boolean;
+    pinsTruncated: boolean;
+    productsTruncated: boolean;
+    callerVotesTruncated: boolean;
   }> => {
     const room = await ctx.db.get("rooms", args.roomId);
-    if (!room) return { counts: {}, myVotedProductIds: [], truncated: false };
+    if (!room) {
+      return {
+        counts: {},
+        myVotedProductIds: [],
+        truncated: false,
+        pinsTruncated: false,
+        productsTruncated: false,
+        callerVotesTruncated: false,
+      };
+    }
     const identity = await ctx.auth.getUserIdentity();
     if (!canViewRoom(room, identity?.subject)) {
       throw new Error("Not authorized to view this room.");
@@ -172,6 +188,12 @@ export const listRoomVotes = query({
         callerKey = args.voterKey.trim().slice(0, 160);
       }
     }
+
+    const rawPins = await ctx.db
+      .query("pins")
+      .withIndex("by_room", (q) => q.eq("roomId", args.roomId))
+      .take(101);
+    const pinsTruncated = rawPins.length > 100;
 
     const rawProducts = await ctx.db
       .query("products")
@@ -208,7 +230,10 @@ export const listRoomVotes = query({
     return {
       counts,
       myVotedProductIds: [...mine],
-      truncated: productsTruncated || callerVotesTruncated,
+      truncated: pinsTruncated || productsTruncated || callerVotesTruncated,
+      pinsTruncated,
+      productsTruncated,
+      callerVotesTruncated,
     };
   },
 });
@@ -219,7 +244,18 @@ export interface VoteDriftEntry {
   actualCount: number;
 }
 
+interface LeaseAcquireResult {
+  acquired: boolean;
+  resumed: boolean;
+  checkpointId: Id<"reconciliationCheckpoints">;
+  runId: string;
+  activeLeaseOwner: string | null;
+  leaseExpiresAt: number | null;
+}
+
 interface BackfillStepResult {
+  checkpointId: Id<"reconciliationCheckpoints"> | null;
+  runId: string | null;
   productsScanned: number;
   productsUpdated: number;
   votePagesRead: number;
@@ -234,16 +270,176 @@ interface BackfillStepResult {
 }
 
 /**
+ * Operator audit helper: inspect the current durable vote reconciliation checkpoint.
+ */
+export const getReconciliationCheckpoint = internalQuery({
+  args: { jobKey: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const jobKey = args.jobKey?.trim() || DEFAULT_VOTE_RECONCILE_JOB_KEY;
+    return await ctx.db
+      .query("reconciliationCheckpoints")
+      .withIndex("by_job_key", (q) => q.eq("jobKey", jobKey))
+      .first();
+  },
+});
+
+/**
+ * Acquire an exclusive lease on a durable reconciliation checkpoint.
+ * - If another runner holds an unexpired lease, rejects with `acquired: false`
+ *   so two runners can never advance the same checkpoint simultaneously.
+ * - If the checkpoint is `in_progress`, resumes it cleanly from the last
+ *   atomically committed batch position.
+ * - If no checkpoint exists or the last pass is `completed`, starts a fresh
+ *   pass with a new `runId` (never reusing a stale completed cursor).
+ */
+export const acquireReconciliationLease = internalMutation({
+  args: {
+    jobKey: v.string(),
+    leaseOwner: v.string(),
+    leaseDurationMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args): Promise<LeaseAcquireResult> => {
+    const now = Date.now();
+    const leaseDurationMs = Math.max(
+      1_000,
+      Math.floor(args.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS)
+    );
+    const existing = await ctx.db
+      .query("reconciliationCheckpoints")
+      .withIndex("by_job_key", (q) => q.eq("jobKey", args.jobKey))
+      .first();
+
+    if (
+      existing &&
+      existing.leaseOwner &&
+      existing.leaseOwner !== args.leaseOwner &&
+      (existing.leaseExpiresAt ?? 0) > now
+    ) {
+      return {
+        acquired: false,
+        resumed: false,
+        checkpointId: existing._id,
+        runId: existing.runId,
+        activeLeaseOwner: existing.leaseOwner,
+        leaseExpiresAt: existing.leaseExpiresAt ?? null,
+      };
+    }
+
+    const leaseExpiresAt = now + leaseDurationMs;
+    if (existing && existing.status === "in_progress") {
+      await ctx.db.patch("reconciliationCheckpoints", existing._id, {
+        leaseOwner: args.leaseOwner,
+        leaseExpiresAt,
+        updatedAt: now,
+      });
+      return {
+        acquired: true,
+        resumed: true,
+        checkpointId: existing._id,
+        runId: existing.runId,
+        activeLeaseOwner: args.leaseOwner,
+        leaseExpiresAt,
+      };
+    }
+
+    const runId = `reconcile_${now.toString(36)}_${args.leaseOwner.slice(-8)}`;
+    if (existing) {
+      await ctx.db.patch("reconciliationCheckpoints", existing._id, {
+        runId,
+        status: "in_progress",
+        cursor: undefined,
+        inProgressProductId: undefined,
+        inProgressVoteCursor: undefined,
+        inProgressVoteCount: 0,
+        remainingProductIds: [],
+        productPagesDone: false,
+        productsScannedInRun: 0,
+        productsUpdatedInRun: 0,
+        driftedCountInRun: 0,
+        leaseOwner: args.leaseOwner,
+        leaseExpiresAt,
+        startedAt: now,
+        updatedAt: now,
+        completedAt: undefined,
+      });
+      return {
+        acquired: true,
+        resumed: false,
+        checkpointId: existing._id,
+        runId,
+        activeLeaseOwner: args.leaseOwner,
+        leaseExpiresAt,
+      };
+    }
+
+    const checkpointId = await ctx.db.insert("reconciliationCheckpoints", {
+      jobKey: args.jobKey,
+      runId,
+      status: "in_progress",
+      inProgressVoteCount: 0,
+      remainingProductIds: [],
+      productPagesDone: false,
+      productsScannedInRun: 0,
+      productsUpdatedInRun: 0,
+      driftedCountInRun: 0,
+      leaseOwner: args.leaseOwner,
+      leaseExpiresAt,
+      startedAt: now,
+      updatedAt: now,
+    });
+    return {
+      acquired: true,
+      resumed: false,
+      checkpointId,
+      runId,
+      activeLeaseOwner: args.leaseOwner,
+      leaseExpiresAt,
+    };
+  },
+});
+
+/**
+ * Release a reconciliation lease ONLY if owned by `args.leaseOwner`.
+ */
+export const releaseReconciliationLease = internalMutation({
+  args: {
+    jobKey: v.string(),
+    leaseOwner: v.string(),
+  },
+  handler: async (ctx, args): Promise<{ released: boolean }> => {
+    const existing = await ctx.db
+      .query("reconciliationCheckpoints")
+      .withIndex("by_job_key", (q) => q.eq("jobKey", args.jobKey))
+      .first();
+    if (!existing || existing.leaseOwner !== args.leaseOwner) {
+      return { released: false };
+    }
+    await ctx.db.patch("reconciliationCheckpoints", existing._id, {
+      leaseOwner: undefined,
+      leaseExpiresAt: undefined,
+      updatedAt: Date.now(),
+    });
+    return { released: true };
+  },
+});
+
+/**
  * Internal maintenance: bounded, resumable, cursor-batched backfill &
  * reconciliation of `products.voteCount` against actual `votes` rows.
  *
- * Strictly bounds vote pages read per transaction (`maxVotePagesPerRun`,
- * 250 votes/page) and preserves lossless continuation checkpoints
- * (`inProgressProductId`, `inProgressVoteCursor`, `remainingProductIds`) so
- * even a single product with >10,000 votes cannot exceed Convex transaction limits.
+ * When `jobKey` + `leaseOwner` are provided (and `dryRun` is false), reads the
+ * durable checkpoint from `reconciliationCheckpoints` AND commits the next
+ * checkpoint atomically inside the SAME Convex transaction so crashes between
+ * batches never lose progress or create ambiguous resumes.
+ *
+ * When `dryRun: true`, performs ZERO writes to `products` and ZERO writes to
+ * `reconciliationCheckpoints`.
  */
 export const backfillProductVoteCounts = internalMutation({
   args: {
+    jobKey: v.optional(v.string()),
+    leaseOwner: v.optional(v.string()),
+    leaseDurationMs: v.optional(v.number()),
     cursor: v.optional(v.string()),
     batchSize: v.optional(v.number()),
     maxVotePagesPerRun: v.optional(v.number()),
@@ -254,10 +450,8 @@ export const backfillProductVoteCounts = internalMutation({
     productPagesDone: v.optional(v.boolean()),
     dryRun: v.optional(v.boolean()),
   },
-  handler: async (
-    ctx,
-    args
-  ): Promise<BackfillStepResult> => {
+  handler: async (ctx, args): Promise<BackfillStepResult> => {
+    const now = Date.now();
     const numItems = Math.min(
       50,
       Math.max(1, Math.floor(args.batchSize ?? 25))
@@ -267,15 +461,111 @@ export const backfillProductVoteCounts = internalMutation({
       Math.max(1, Math.floor(args.maxVotePagesPerRun ?? 10))
     );
     const dryRun = Boolean(args.dryRun);
+    const leaseDurationMs = Math.max(
+      1_000,
+      Math.floor(args.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS)
+    );
+
+    let checkpoint: Doc<"reconciliationCheckpoints"> | null = null;
+    if (!dryRun && args.jobKey) {
+      if (!args.leaseOwner) {
+        throw new Error(
+          "leaseOwner is required when advancing a durable reconciliation checkpoint."
+        );
+      }
+      checkpoint = await ctx.db
+        .query("reconciliationCheckpoints")
+        .withIndex("by_job_key", (q) => q.eq("jobKey", args.jobKey!))
+        .first();
+      if (!checkpoint) {
+        throw new Error(
+          `Reconciliation checkpoint "${args.jobKey}" not found. Acquire lease first.`
+        );
+      }
+      if (
+        checkpoint.leaseOwner !== args.leaseOwner ||
+        (checkpoint.leaseExpiresAt ?? 0) < now
+      ) {
+        throw new Error(
+          "Reconciliation lease is not held by this runner or has expired."
+        );
+      }
+      if (checkpoint.status === "completed") {
+        return {
+          checkpointId: checkpoint._id,
+          runId: checkpoint.runId,
+          productsScanned: 0,
+          productsUpdated: 0,
+          votePagesRead: 0,
+          drifted: [],
+          nextCursor: null,
+          inProgressProductId: null,
+          inProgressVoteCursor: null,
+          inProgressVoteCount: 0,
+          remainingProductIds: [],
+          productPagesDone: true,
+          isDone: true,
+        };
+      }
+    }
 
     let votePagesRead = 0;
     let productsScanned = 0;
     let productsUpdated = 0;
     const drifted: VoteDriftEntry[] = [];
 
-    let nextCursor: string | null = args.cursor ?? null;
-    let productPagesDone = Boolean(args.productPagesDone);
-    const queue: Id<"products">[] = [...(args.remainingProductIds ?? [])];
+    let nextCursor: string | null = checkpoint
+      ? (checkpoint.cursor ?? null)
+      : (args.cursor ?? null);
+    let productPagesDone = checkpoint
+      ? checkpoint.productPagesDone
+      : Boolean(args.productPagesDone);
+    const queue: Id<"products">[] = checkpoint
+      ? [...(checkpoint.remainingProductIds ?? [])]
+      : [...(args.remainingProductIds ?? [])];
+    const startInProgressProductId = checkpoint
+      ? checkpoint.inProgressProductId
+      : args.inProgressProductId;
+    const startInProgressVoteCursor = checkpoint
+      ? (checkpoint.inProgressVoteCursor ?? null)
+      : (args.inProgressVoteCursor ?? null);
+    const startInProgressVoteCount = checkpoint
+      ? (checkpoint.inProgressVoteCount ?? 0)
+      : (args.inProgressVoteCount ?? 0);
+
+    const commitAndReturn = async (
+      state: Omit<BackfillStepResult, "checkpointId" | "runId">
+    ): Promise<BackfillStepResult> => {
+      if (checkpoint && !dryRun) {
+        const scannedTotal =
+          checkpoint.productsScannedInRun + state.productsScanned;
+        const updatedTotal =
+          checkpoint.productsUpdatedInRun + state.productsUpdated;
+        const driftedTotal =
+          checkpoint.driftedCountInRun + state.drifted.length;
+        await ctx.db.patch("reconciliationCheckpoints", checkpoint._id, {
+          status: state.isDone ? "completed" : "in_progress",
+          cursor: state.nextCursor ?? undefined,
+          inProgressProductId: state.inProgressProductId ?? undefined,
+          inProgressVoteCursor: state.inProgressVoteCursor ?? undefined,
+          inProgressVoteCount: state.inProgressVoteCount,
+          remainingProductIds: state.remainingProductIds,
+          productPagesDone: state.productPagesDone,
+          productsScannedInRun: scannedTotal,
+          productsUpdatedInRun: updatedTotal,
+          driftedCountInRun: driftedTotal,
+          leaseOwner: state.isDone ? undefined : args.leaseOwner,
+          leaseExpiresAt: state.isDone ? undefined : now + leaseDurationMs,
+          updatedAt: now,
+          ...(state.isDone ? { completedAt: now } : {}),
+        });
+      }
+      return {
+        checkpointId: checkpoint?._id ?? null,
+        runId: checkpoint?.runId ?? null,
+        ...state,
+      };
+    };
 
     const reconcileSingleProduct = async (
       productId: Id<"products">,
@@ -325,26 +615,26 @@ export const backfillProductVoteCounts = internalMutation({
     };
 
     // 1. Finish any product paused mid-vote-scan from the prior batch.
-    if (args.inProgressProductId) {
+    if (startInProgressProductId) {
       const resumed = await reconcileSingleProduct(
-        args.inProgressProductId,
-        args.inProgressVoteCursor ?? null,
-        args.inProgressVoteCount ?? 0
+        startInProgressProductId,
+        startInProgressVoteCursor,
+        startInProgressVoteCount
       );
       if (!resumed.completed) {
-        return {
+        return await commitAndReturn({
           productsScanned,
           productsUpdated,
           votePagesRead,
           drifted,
           nextCursor,
-          inProgressProductId: args.inProgressProductId,
+          inProgressProductId: startInProgressProductId,
           inProgressVoteCursor: resumed.voteCursor,
           inProgressVoteCount: resumed.voteCount,
           remainingProductIds: queue,
           productPagesDone,
           isDone: false,
-        };
+        });
       }
     }
 
@@ -365,7 +655,7 @@ export const backfillProductVoteCounts = internalMutation({
       const productId = queue.shift()!;
       const res = await reconcileSingleProduct(productId, null, 0);
       if (!res.completed) {
-        return {
+        return await commitAndReturn({
           productsScanned,
           productsUpdated,
           votePagesRead,
@@ -377,12 +667,12 @@ export const backfillProductVoteCounts = internalMutation({
           remainingProductIds: queue,
           productPagesDone,
           isDone: false,
-        };
+        });
       }
     }
 
     const isDone = productPagesDone && queue.length === 0;
-    return {
+    return await commitAndReturn({
       productsScanned,
       productsUpdated,
       votePagesRead,
@@ -394,14 +684,36 @@ export const backfillProductVoteCounts = internalMutation({
       remainingProductIds: queue,
       productPagesDone,
       isDone,
-    };
+    });
   },
 });
 
+export interface VoteReconcileRunSummary {
+  jobKey: string;
+  checkpointId: Id<"reconciliationCheckpoints"> | null;
+  runId: string;
+  resumedFromCheckpoint: boolean;
+  skippedDueToActiveLease: boolean;
+  continuationScheduled: boolean;
+  batchesExecuted: number;
+  totalProductsScanned: number;
+  totalProductsUpdated: number;
+  totalVotePagesRead: number;
+  driftedCount: number;
+  driftedSample: VoteDriftEntry[];
+  isDone: boolean;
+  dryRun: boolean;
+}
+
 /**
  * Executable operator & scheduled cron runner (RC-07):
- * Loops `backfillProductVoteCounts` across bounded batches, records drift,
- * and logs an auditable reconciliation summary.
+ * - For live runs (`dryRun: false`): acquires an exclusive lease on the durable
+ *   `reconciliationCheckpoints` row, automatically resumes any `in_progress`
+ *   checkpoint from a prior run/crash, commits checkpoint progress atomically
+ *   with every batch mutation, releases the lease in `finally`, and optionally
+ *   schedules a lease-protected continuation when `isDone: false`.
+ * - For dry runs (`dryRun: true`): executes completely read-only in memory,
+ *   never touching `products.voteCount` or `reconciliationCheckpoints`.
  */
 export const runVoteBackfillAndReconcile = internalAction({
   args: {
@@ -409,20 +721,12 @@ export const runVoteBackfillAndReconcile = internalAction({
     batchSize: v.optional(v.number()),
     maxVotePagesPerRun: v.optional(v.number()),
     dryRun: v.optional(v.boolean()),
+    jobKey: v.optional(v.string()),
+    leaseOwner: v.optional(v.string()),
+    leaseDurationMs: v.optional(v.number()),
+    scheduleContinuation: v.optional(v.boolean()),
   },
-  handler: async (
-    ctx,
-    args
-  ): Promise<{
-    batchesExecuted: number;
-    totalProductsScanned: number;
-    totalProductsUpdated: number;
-    totalVotePagesRead: number;
-    driftedCount: number;
-    driftedSample: VoteDriftEntry[];
-    isDone: boolean;
-    dryRun: boolean;
-  }> => {
+  handler: async (ctx, args): Promise<VoteReconcileRunSummary> => {
     const maxBatches = Math.min(
       100,
       Math.max(1, Math.floor(args.maxBatches ?? 25))
@@ -436,13 +740,117 @@ export const runVoteBackfillAndReconcile = internalAction({
       Math.max(1, Math.floor(args.maxVotePagesPerRun ?? 10))
     );
     const dryRun = Boolean(args.dryRun);
+    const jobKey = args.jobKey?.trim() || DEFAULT_VOTE_RECONCILE_JOB_KEY;
+    const leaseOwner =
+      args.leaseOwner?.trim() ||
+      `runner_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
-    let cursor: string | undefined;
-    let inProgressProductId: Id<"products"> | undefined;
-    let inProgressVoteCursor: string | undefined;
-    let inProgressVoteCount = 0;
-    let remainingProductIds: Id<"products">[] = [];
-    let productPagesDone = false;
+    if (dryRun) {
+      let cursor: string | undefined;
+      let inProgressProductId: Id<"products"> | undefined;
+      let inProgressVoteCursor: string | undefined;
+      let inProgressVoteCount = 0;
+      let remainingProductIds: Id<"products">[] = [];
+      let productPagesDone = false;
+
+      let batchesExecuted = 0;
+      let totalProductsScanned = 0;
+      let totalVotePagesRead = 0;
+      let driftedCount = 0;
+      const driftedSample: VoteDriftEntry[] = [];
+      let isDone = false;
+
+      while (batchesExecuted < maxBatches) {
+        const step: BackfillStepResult = await ctx.runMutation(
+          internal.votes.backfillProductVoteCounts,
+          {
+            ...(cursor ? { cursor } : {}),
+            batchSize,
+            maxVotePagesPerRun,
+            ...(inProgressProductId ? { inProgressProductId } : {}),
+            ...(inProgressVoteCursor ? { inProgressVoteCursor } : {}),
+            ...(inProgressProductId ? { inProgressVoteCount } : {}),
+            ...(remainingProductIds.length > 0 ? { remainingProductIds } : {}),
+            productPagesDone,
+            dryRun: true,
+          }
+        );
+
+        batchesExecuted += 1;
+        totalProductsScanned += step.productsScanned;
+        totalVotePagesRead += step.votePagesRead;
+        driftedCount += step.drifted.length;
+        for (const entry of step.drifted) {
+          if (driftedSample.length < 20) driftedSample.push(entry);
+        }
+
+        cursor = step.nextCursor ?? undefined;
+        inProgressProductId = step.inProgressProductId ?? undefined;
+        inProgressVoteCursor = step.inProgressVoteCursor ?? undefined;
+        inProgressVoteCount = step.inProgressVoteCount;
+        remainingProductIds = step.remainingProductIds;
+        productPagesDone = step.productPagesDone;
+        isDone = step.isDone;
+        if (isDone) break;
+      }
+
+      return {
+        jobKey,
+        checkpointId: null,
+        runId: `dry_run_${Date.now().toString(36)}`,
+        resumedFromCheckpoint: false,
+        skippedDueToActiveLease: false,
+        continuationScheduled: false,
+        batchesExecuted,
+        totalProductsScanned,
+        totalProductsUpdated: 0,
+        totalVotePagesRead,
+        driftedCount,
+        driftedSample,
+        isDone,
+        dryRun: true,
+      };
+    }
+
+    const lease: LeaseAcquireResult = await ctx.runMutation(
+      internal.votes.acquireReconciliationLease,
+      {
+        jobKey,
+        leaseOwner,
+        ...(args.leaseDurationMs !== undefined
+          ? { leaseDurationMs: args.leaseDurationMs }
+          : {}),
+      }
+    );
+
+    if (!lease.acquired) {
+      console.warn(
+        "[barong] voteCount reconciliation skipped: active lease held",
+        {
+          jobKey,
+          checkpointId: String(lease.checkpointId),
+          runId: lease.runId,
+          activeLeaseOwner: lease.activeLeaseOwner,
+          leaseExpiresAt: lease.leaseExpiresAt,
+        }
+      );
+      return {
+        jobKey,
+        checkpointId: lease.checkpointId,
+        runId: lease.runId,
+        resumedFromCheckpoint: false,
+        skippedDueToActiveLease: true,
+        continuationScheduled: false,
+        batchesExecuted: 0,
+        totalProductsScanned: 0,
+        totalProductsUpdated: 0,
+        totalVotePagesRead: 0,
+        driftedCount: 0,
+        driftedSample: [],
+        isDone: false,
+        dryRun: false,
+      };
+    }
 
     let batchesExecuted = 0;
     let totalProductsScanned = 0;
@@ -452,42 +860,64 @@ export const runVoteBackfillAndReconcile = internalAction({
     const driftedSample: VoteDriftEntry[] = [];
     let isDone = false;
 
-    while (batchesExecuted < maxBatches) {
-      const step: BackfillStepResult = await ctx.runMutation(
-        internal.votes.backfillProductVoteCounts,
-        {
-          ...(cursor ? { cursor } : {}),
-          batchSize,
-          maxVotePagesPerRun,
-          ...(inProgressProductId ? { inProgressProductId } : {}),
-          ...(inProgressVoteCursor ? { inProgressVoteCursor } : {}),
-          ...(inProgressProductId ? { inProgressVoteCount } : {}),
-          ...(remainingProductIds.length > 0 ? { remainingProductIds } : {}),
-          productPagesDone,
-          dryRun,
+    try {
+      while (batchesExecuted < maxBatches) {
+        const step: BackfillStepResult = await ctx.runMutation(
+          internal.votes.backfillProductVoteCounts,
+          {
+            jobKey,
+            leaseOwner,
+            ...(args.leaseDurationMs !== undefined
+              ? { leaseDurationMs: args.leaseDurationMs }
+              : {}),
+            batchSize,
+            maxVotePagesPerRun,
+            dryRun: false,
+          }
+        );
+
+        batchesExecuted += 1;
+        totalProductsScanned += step.productsScanned;
+        totalProductsUpdated += step.productsUpdated;
+        totalVotePagesRead += step.votePagesRead;
+        driftedCount += step.drifted.length;
+        for (const entry of step.drifted) {
+          if (driftedSample.length < 20) driftedSample.push(entry);
         }
-      );
-
-      batchesExecuted += 1;
-      totalProductsScanned += step.productsScanned;
-      totalProductsUpdated += step.productsUpdated;
-      totalVotePagesRead += step.votePagesRead;
-      driftedCount += step.drifted.length;
-      for (const entry of step.drifted) {
-        if (driftedSample.length < 20) driftedSample.push(entry);
+        isDone = step.isDone;
+        if (isDone) break;
       }
-
-      cursor = step.nextCursor ?? undefined;
-      inProgressProductId = step.inProgressProductId ?? undefined;
-      inProgressVoteCursor = step.inProgressVoteCursor ?? undefined;
-      inProgressVoteCount = step.inProgressVoteCount;
-      remainingProductIds = step.remainingProductIds;
-      productPagesDone = step.productPagesDone;
-      isDone = step.isDone;
-      if (isDone) break;
+    } finally {
+      await ctx.runMutation(internal.votes.releaseReconciliationLease, {
+        jobKey,
+        leaseOwner,
+      });
     }
 
-    const summary = {
+    let continuationScheduled = false;
+    if (!isDone && args.scheduleContinuation === true) {
+      await ctx.scheduler.runAfter(
+        5_000,
+        internal.votes.runVoteBackfillAndReconcile,
+        {
+          jobKey,
+          maxBatches,
+          batchSize,
+          maxVotePagesPerRun,
+          dryRun: false,
+          scheduleContinuation: true,
+        }
+      );
+      continuationScheduled = true;
+    }
+
+    const summary: VoteReconcileRunSummary = {
+      jobKey,
+      checkpointId: lease.checkpointId,
+      runId: lease.runId,
+      resumedFromCheckpoint: lease.resumed,
+      skippedDueToActiveLease: false,
+      continuationScheduled,
       batchesExecuted,
       totalProductsScanned,
       totalProductsUpdated,
@@ -495,16 +925,19 @@ export const runVoteBackfillAndReconcile = internalAction({
       driftedCount,
       driftedSample,
       isDone,
-      dryRun,
+      dryRun: false,
     };
     if (driftedCount > 0 || !isDone) {
       console.warn("[barong] voteCount reconciliation report", summary);
     } else {
       console.log("[barong] voteCount reconciliation clean", {
+        jobKey,
+        checkpointId: String(lease.checkpointId),
+        runId: lease.runId,
+        resumedFromCheckpoint: lease.resumed,
         batchesExecuted,
         totalProductsScanned,
         totalVotePagesRead,
-        dryRun,
       });
     }
     return summary;

@@ -316,6 +316,9 @@ export function useRoomVotes(
         counts: {} as Record<string, number>,
         myVotedProductIds: [] as string[],
         truncated: false,
+        pinsTruncated: false,
+        productsTruncated: false,
+        callerVotesTruncated: false,
       };
     }
     return votesQuery;

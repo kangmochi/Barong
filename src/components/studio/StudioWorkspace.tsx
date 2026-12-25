@@ -739,9 +739,20 @@ export function StudioWorkspace({
       {liveVoteSummary.truncated ? (
         <div
           role="status"
+          data-truncated="true"
           className="mt-4 rounded-2xl border border-[#c9a25e]/35 bg-[#c9a25e]/10 px-4 py-2 text-xs text-[#e8c98a]"
         >
-          Showing the first 200 products and votes in this room.
+          {(() => {
+            const parts: string[] = [];
+            if (liveVoteSummary.pinsTruncated) parts.push("first 100 pins");
+            if (liveVoteSummary.productsTruncated) parts.push("first 200 products");
+            if (liveVoteSummary.callerVotesTruncated) {
+              parts.push("first 200 personal vote selections");
+            }
+            return parts.length > 0
+              ? `Room display cap reached: showing the ${parts.join(", ")} in this room.`
+              : "Showing the first 200 products and votes in this room.";
+          })()}
         </div>
       ) : null}
 
